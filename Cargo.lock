@@ -1467,7 +1467,6 @@ dependencies = [
  "fontdb",
  "fontdue",
  "glyphon",
- "khronos-egl",
  "pollster",
  "ratatui",
  "ratatui-core",

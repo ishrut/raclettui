@@ -225,7 +225,7 @@ impl GridRenderer {
         // starting to initialise quad pipeline
         let quad_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Quad Shader"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("shaders.wgsl").into())
+            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/shaders.wgsl").into())
         });
 
         let quad_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {

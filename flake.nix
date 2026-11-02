@@ -34,7 +34,6 @@
             vulkan-tools
             mesa
 
-
             # wayland packages
             wayland
 
@@ -54,6 +53,13 @@
 
           RUST_SRC_PATH = rustPlatform.rustLibSrc;
           LIBCLANG_PATH = "${llvmPackages.libclang.lib}/lib";
+          # wgpu dlopens these at runtime, so they are not in the binary's RUNPATH
+          LD_LIBRARY_PATH = lib.makeLibraryPath [
+            vulkan-loader
+            libglvnd
+            wayland
+            libxkbcommon
+          ];
           shellHook = ''
           '';
         };

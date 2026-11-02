@@ -69,7 +69,7 @@ pub struct WindowBuilder {
     /// Anchors defining which edges of the screen the surface
     /// should be attached to.
     /// Multiple anchors can be combined (e.g., Top + Left + Right).
-    pub anchors: Vec<Anchor>,
+    pub anchors: Anchor,
 
     /// Optional margins (top, right, bottom, left).
     /// When `None`, margins default to compositor-defined values (usually zero).
@@ -123,7 +123,7 @@ impl std::default::Default for WindowBuilder {
             namespace: "".to_string(),
             width: 0,
             height: 0,
-            anchors: Vec::<Anchor>::new(),
+            anchors: Anchor::empty(),
             margin: None,
             exclusive_zone: None,
             keyboard_interactivity: None,
@@ -159,15 +159,7 @@ impl WindowBuilder {
     ///
     /// This method may be called multiple times to combine anchors.
     pub fn set_anchor(mut self, anchor: Anchor) -> Self {
-        self.anchors.push(anchor);
-        self
-    }
-
-    /// Adds multiple anchors to the surface.
-    ///
-    /// Existing anchors are preserved and the provided anchors are appended.
-    pub fn set_anchors(mut self, anchors: Vec<Anchor>) -> Self {
-        self.anchors.extend(anchors);
+        self.anchors = anchor;
         self
     }
 
@@ -249,10 +241,10 @@ impl WindowBuilder {
         self
     }
 
-    /// All anchors combined into a single bitflag value.
-    pub(crate) fn anchor_flags(&self) -> Anchor {
-        self.anchors.iter().fold(Anchor::empty(), |acc, anchor| acc | *anchor)
-    }
+    // /// All anchors combined into a single bitflag value.
+    // pub(crate) fn anchor_flags(&self) -> Anchor {
+    //     self.anchors.iter().fold(Anchor::empty(), |acc, anchor| acc | *anchor)
+    // }
 
     /// Reads the configured font file, or the system monospace font.
     fn font_data(&self) -> Result<Vec<u8>, Error> {

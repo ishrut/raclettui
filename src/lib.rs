@@ -108,10 +108,12 @@
 pub mod builder;
 pub mod events;
 pub mod colors;
-mod cpu;
-mod wgpu;
 mod wayland;
 mod error;
+mod window;
+mod render;
+mod backend;
+mod utils;
 
 /// Layer shell types used to configure a [`WindowBuilder`].
 pub mod layer {
@@ -124,10 +126,4 @@ pub mod layer {
 pub use layer::{Layer, Anchor, KeyboardInteractivity};
 pub use builder::WindowBuilder;
 pub use error::Error;
-pub use cpu::{
-    window::CpuWindow,
-    buffer::TerminalBuffer,
-};
-pub use wgpu::{
-    window::WgpuWindow,
-};
+pub use window::WgpuWindow;

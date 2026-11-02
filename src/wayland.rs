@@ -148,7 +148,7 @@ pub(crate) fn connect(
 /// Rejects configurations the compositor would answer with a protocol error.
 fn validate(builder: &WindowBuilder) -> Result<(), Error> {
     use zwlr_layer_surface_v1::Anchor;
-    let anchor = builder.anchor_flags();
+    let anchor = builder.anchors;
     if builder.width == 0 && !anchor.contains(Anchor::Left | Anchor::Right) {
         return Err(Error::InvalidConfiguration(
             "width is 0 but the surface is not anchored to both the left and right edges",
@@ -164,7 +164,7 @@ fn validate(builder: &WindowBuilder) -> Result<(), Error> {
 
 fn configure_layer_surface(layer_surface: &ZwlrLayerSurfaceV1, builder: &WindowBuilder) {
     // set_anchor replaces the previous anchor, so all anchors are sent at once
-    layer_surface.set_anchor(builder.anchor_flags());
+    layer_surface.set_anchor(builder.anchors);
     layer_surface.set_size(builder.width, builder.height);
     if let Some(zone) = builder.exclusive_zone {
         layer_surface.set_exclusive_zone(zone);
