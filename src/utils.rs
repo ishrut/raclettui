@@ -1,37 +1,6 @@
 use pollster::FutureExt as _;
 use crate::Error;
 
-pub fn wgpu_create_adapter(instance: &wgpu::Instance, surface: &wgpu::Surface) -> Result<wgpu::Adapter, Error> {
-
-    let adapter = instance
-        .request_adapter(&wgpu::RequestAdapterOptionsBase {
-            power_preference: wgpu::PowerPreference::default(),
-            force_fallback_adapter: false,
-            compatible_surface: Some(surface),
-        })
-        .block_on()
-        .map_err(Error::WgpuAdapterError)?;
-    Ok(adapter)
-}
-
-pub fn wgpu_get_device_queue(adapter: &wgpu::Adapter) -> Result<(wgpu::Device, wgpu::Queue), Error> {
-
-    let (wgpu_device, wgpu_queue) = adapter
-        .request_device(&wgpu::DeviceDescriptor {
-            label: Some("Default Wgpu Device"),
-            required_features: wgpu::Features::empty(),
-            experimental_features: wgpu::ExperimentalFeatures::disabled(),
-            required_limits: wgpu::Limits::default(),
-            // whether to favor performance or memory, performance is default
-            memory_hints: Default::default(),
-            trace: wgpu::Trace::Off,
-        })
-        .block_on()
-        .map_err(Error::WgpuRequestDeviceError)?;
-
-    Ok((wgpu_device, wgpu_queue))
-}
-
 // if window is resized new configuration is needed
 pub fn wgpu_get_surface_config(surface: &wgpu::Surface, adapter: &wgpu::Adapter, width: u32, height: u32) -> Result<wgpu::SurfaceConfiguration, Error> {
 

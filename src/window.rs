@@ -1,5 +1,6 @@
 use std::ffi::c_void;
 use std::ptr::NonNull;
+use pollster::FutureExt as _;
 
 use ratatui_core::layout::Position;
 use ratatui_core::style::Modifier;
@@ -96,9 +97,30 @@ impl WindowBuilder {
         }
         .map_err(|_| Error::WgpuWindowError)?;
 
-        let adapter = utils::wgpu_create_adapter(&instance, &wgpu_surface)?;
-        let (wgpu_device, wgpu_queue) = utils::wgpu_get_device_queue(&adapter)?;
+        let adapter = instance
+            .request_adapter(&wgpu::RequestAdapterOptionsBase {
+                power_preference: wgpu::PowerPreference::default(),
+                force_fallback_adapter: false,
+                compatible_surface: Some(&wgpu_surface),
+            })
+            .block_on()
+            .map_err(Error::WgpuAdapterError)?;
+
+        let (wgpu_device, wgpu_queue) = adapter
+            .request_device(&wgpu::DeviceDescriptor {
+                label: Some("Default Wgpu Device"),
+                required_features: wgpu::Features::empty(),
+                experimental_features: wgpu::ExperimentalFeatures::disabled(),
+                required_limits: wgpu::Limits::default(),
+                // whether to favor performance or memory, performance is default
+                memory_hints: Default::default(),
+                trace: wgpu::Trace::Off,
+            })
+            .block_on()
+            .map_err(Error::WgpuRequestDeviceError)?;
+
         let wgpu_config = utils::wgpu_get_surface_config(&wgpu_surface, &adapter, state.width, state.height)?;
+
         wgpu_surface.configure(&wgpu_device, &wgpu_config);
 
         let grid_renderer = GridRenderer::new(
