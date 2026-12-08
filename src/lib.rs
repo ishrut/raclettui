@@ -89,18 +89,22 @@
 //! - `libwayland-client` and `libxkbcommon`.
 //! - A Vulkan capable driver.
 //!
-//! ## Limitations
+//! ## Rendering
 //!
-//! - Only the first character of a cell's grapheme is drawn, there is no
-//!   text shaping (ligatures, combining marks).
+//! - Grapheme clusters (combining marks, emoji sequences, flags) are shaped
+//!   within their cell; there are no ligatures across cells.
 //! - Bold and italic use the matching faces of the font, or are synthesized.
 //!   Underline, crossed out, dim, reversed and hidden are supported, blink is not.
 //! - The cursor is drawn as a block.
-//! - Box drawing (except double lines), block elements, braille and
-//!   powerline separators are drawn procedurally so they join seamlessly.
-//! - Missing characters fall back to a fixed list of common symbol, emoji
-//!   and CJK font families, fontconfig is not consulted.
-//! - Fractional / HiDPI scaling is not handled, surfaces render at scale 1.
+//! - Box drawing, block elements, braille and powerline separators are drawn
+//!   procedurally so they join seamlessly.
+//! - Missing characters fall back to common symbol, emoji and CJK families
+//!   first, then to any installed font that has them.
+//! - Fractional (`wp_fractional_scale_v1`) and integer output scales are
+//!   supported: glyphs are rasterized at the scaled size.
+//! - Only the cells that changed are uploaded, and nothing is rendered when
+//!   no cell changed. See [`WindowBuilder::set_incremental_rendering`] and
+//!   [`WindowBuilder::set_text_gamma`] for tuning.
 //!
 //! ## Error handling
 //!

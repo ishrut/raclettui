@@ -101,6 +101,13 @@ pub struct WindowBuilder {
     /// Opacity of the text, from `0.0` (transparent) to `1.0` (opaque).
     pub fg_alpha: f32,
 
+    /// Gamma applied to glyph coverage, see [`set_text_gamma`](Self::set_text_gamma).
+    pub text_gamma: f32,
+
+    /// Draw only changed cells into a persistent texture, see
+    /// [`set_incremental_rendering`](Self::set_incremental_rendering).
+    pub incremental_rendering: bool,
+
     /// Which key events are reported, see
     /// [`set_keyboard_enhancement_flags`](Self::set_keyboard_enhancement_flags).
     pub keyboard_enhancement_flags: KeyboardEnhancementFlags,
@@ -135,6 +142,8 @@ impl std::default::Default for WindowBuilder {
             font_size: 17.0,
             bg_alpha: 1.0,
             fg_alpha: 1.0,
+            text_gamma: 1.0,
+            incremental_rendering: false,
             keyboard_enhancement_flags: KeyboardEnhancementFlags::empty(),
         }
     }
@@ -241,6 +250,30 @@ impl WindowBuilder {
     /// Sets the opacity of the text, clamped to `0.0..=1.0`.
     pub fn set_fg_alpha(mut self, alpha: f32) -> Self {
         self.fg_alpha = alpha.clamp(0.0, 1.0);
+        self
+    }
+
+    /// Sets the gamma applied to glyph coverage, clamped to `0.5..=3.0`.
+    ///
+    /// The default `1.0` draws glyphs as rasterized. Higher values thicken
+    /// and darken antialiased edges, which helps thin fonts on dark, and in
+    /// particular translucent, backgrounds (`1.5` to `2.0` is a good start);
+    /// lower values make text thinner.
+    pub fn set_text_gamma(mut self, gamma: f32) -> Self {
+        self.text_gamma = gamma.clamp(0.5, 3.0);
+        self
+    }
+
+    /// Draws only the cells that changed into a persistent texture, which is
+    /// then copied to the surface, instead of drawing every cell each frame.
+    ///
+    /// This lowers the GPU time of frames that change few cells in large
+    /// windows (about 30% for a few cells at 1920x1080), but costs a texture
+    /// the size of the window (8 MiB at 1920x1080) and makes frames that
+    /// change everything slower. It brings nothing for small surfaces such as
+    /// bars. Disabled by default; ignored if the surface can't be copied to.
+    pub fn set_incremental_rendering(mut self, enabled: bool) -> Self {
+        self.incremental_rendering = enabled;
         self
     }
 

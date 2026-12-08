@@ -99,6 +99,8 @@ fn main() -> std::io::Result<()> {
 | `set_namespace` | Name compositors use to identify the surface, e.g. in window rules. |
 | `set_font_path` / `set_font_size` | Monospace font file and size in pixels. Defaults to the system monospace font at 17px. |
 | `set_bg_alpha` / `set_fg_alpha` | Opacity of the background and of the text, from `0.0` to `1.0`. |
+| `set_text_gamma` | Gamma for glyph edges: above `1.0` thickens thin text on dark or translucent backgrounds. |
+| `set_incremental_rendering` | Draw only changed cells into a persistent texture. Saves GPU time for small updates in large windows, costs a window-sized texture. |
 | `set_keyboard_enhancement_flags` | Like crossterm's `PushKeyboardEnhancementFlags`: `REPORT_EVENT_TYPES` adds key repeat / release events. |
 
 ### Events
@@ -110,6 +112,7 @@ The `raclettui::event` module mirrors `crossterm::event`:
 - `Event::Mouse(MouseEvent)` with `kind` (`Down`, `Up`, `Drag`, `Moved`, `ScrollUp`, ...), `column` and `row` **in cells**, ready to compare with Ratatui `Rect`s, and `modifiers`.
 - `Event::Resize(columns, rows)` when the number of cells changes, the Ratatui grid follows automatically.
 - `Event::FocusGained` / `Event::FocusLost` for keyboard focus.
+- `Event::Paste(String)` when the clipboard is pasted with Ctrl+Shift+V or Shift+Insert.
 - `Event::Closed` when the compositor closes the surface (not part of crossterm).
 
 `raclettui::Error` converts into `std::io::Error`, so functions returning `std::io::Result` work as with crossterm. The `crossterm` cargo feature adds conversions into the `crossterm::event` types.
@@ -140,10 +143,9 @@ A Nix flake provides a development shell (`nix develop`) and runs clippy and the
 
 ## Limitations
 
-- Only the first character of each cell is drawn: no text shaping, ligatures or combining marks.
-- Double line box drawing characters come from the font instead of being drawn procedurally.
-- Fallback fonts for missing characters come from a fixed list of common families, fontconfig is not consulted.
-- HiDPI / fractional scaling is not handled yet.
+- Text is shaped per cell (combining marks, emoji sequences and flags work), ligatures across cells are not supported.
+- Popups (`xdg_popup`) are not provided: applications can open more layer surfaces with their own `WindowBuilder` and read the events of each with `WgpuWindow::event_reader`.
+- Blinking text is not animated.
 
 ## Documentation
 

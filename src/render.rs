@@ -37,10 +37,17 @@ const NO_CURSOR: u32 = u32::MAX;
 /// Damaged spans closer than this many cells are uploaded as one copy.
 const MERGE_GAP: usize = 64;
 
-/// `CellText` flag: the cell shows the right half of a wide character.
+/// Cell text flag: the cell shows the right half of a wide symbol.
 const TEXT_WIDE_RIGHT: u32 = 1 << 23;
-/// `CellText` flag: the character is wide.
+/// Cell text flag: the symbol is wide.
 const TEXT_WIDE: u32 = 1 << 24;
+/// Cell text flag: the low 21 bits are an index into the cluster interner,
+/// not a character.
+const TEXT_CLUSTER: u32 = 1 << 25;
+/// Bits of the cell text holding the character or cluster index.
+const TEXT_VALUE: u32 = 0x1F_FFFF;
+/// The cluster interner is compacted when it grows beyond this.
+const MAX_CLUSTERS: usize = 4096;
 
 /// One cell as uploaded to the GPU.
 #[repr(C)]
@@ -63,7 +70,7 @@ struct Uniforms {
     cursor: u32,
     slots_per_row: u32,
     _pad: u32,
-    /// underline y, strikethrough y, thickness, unused
+    /// underline y, strikethrough y, thickness, inverse text gamma
     lines: [f32; 4],
 }
 
@@ -77,6 +84,8 @@ pub(crate) fn grid_size(width: u32, height: u32, cell: (u32, u32)) -> (u32, u32)
 pub(crate) struct FrameStats {
     pub uploaded_bytes: usize,
     pub upload_copies: usize,
+    /// Cells drawn by [`GridRenderer::draw`] with a persistent target.
+    pub drawn_cells: usize,
 }
 
 pub(crate) struct GridRenderer {
@@ -89,14 +98,23 @@ pub(crate) struct GridRenderer {
     cols: u32,
     rows: u32,
     cells: Vec<CellInstance>,
-    /// What each cell shows (`char | style << 21 | flags`), kept to
-    /// re-resolve glyphs after an atlas reset.
+    /// What each cell shows (`char | style << 21 | flags`, or a cluster
+    /// index with [`TEXT_CLUSTER`]), kept to re-resolve glyphs after an
+    /// atlas reset.
     text: Vec<u32>,
+    /// Grapheme clusters (symbols of more than one character) shown in cells.
+    clusters: Vec<Box<str>>,
+    cluster_ids: std::collections::HashMap<Box<str>, u32>,
     blank: CellInstance,
     /// Damaged `[start, end)` column span per row, empty when `start >= end`.
     damage: Vec<(u32, u32)>,
     damaged: bool,
+    /// Damaged cell ranges of the frame being prepared, uploaded and, with a
+    /// persistent target, redrawn.
     upload_ranges: Vec<(usize, usize)>,
+    /// The whole grid must be drawn, e.g. after a resize: a persistent
+    /// target doesn't hold a valid previous frame.
+    full_redraw: bool,
     pub stats: FrameStats,
 
     instance_buffer: wgpu::Buffer,
@@ -109,8 +127,14 @@ pub(crate) struct GridRenderer {
     bind_generation: u64,
     pipeline: wgpu::RenderPipeline,
 
-    fg_alpha: f32,
-    bg_alpha: f32,
+    /// Alpha bytes applied to ratatui cells, precomputed so the hot path
+    /// has no float math.
+    fg_alpha: u8,
+    dim_fg_alpha: u8,
+    bg_alpha: u8,
+    /// Font size at scale 1.
+    base_font_size: f32,
+    scale: f32,
 }
 
 impl GridRenderer {
@@ -224,10 +248,13 @@ impl GridRenderer {
             rows: 0,
             cells: Vec::new(),
             text: Vec::new(),
+            clusters: Vec::new(),
+            cluster_ids: std::collections::HashMap::new(),
             blank,
             damage: Vec::new(),
             damaged: false,
             upload_ranges: Vec::new(),
+            full_redraw: true,
             stats: FrameStats::default(),
             instance_buffer,
             instance_capacity: 1,
@@ -237,7 +264,7 @@ impl GridRenderer {
                     metrics.underline_y as f32,
                     metrics.strike_y as f32,
                     metrics.stroke as f32,
-                    0.0,
+                    1.0 / builder.text_gamma.clamp(0.5, 3.0),
                 ],
                 ..Default::default()
             },
@@ -247,8 +274,11 @@ impl GridRenderer {
             bind_group,
             bind_generation,
             pipeline,
-            fg_alpha: builder.fg_alpha,
-            bg_alpha: builder.bg_alpha,
+            fg_alpha: RaclettuiColor::alpha_byte(builder.fg_alpha),
+            dim_fg_alpha: RaclettuiColor::alpha_byte(builder.fg_alpha * 0.5),
+            base_font_size: builder.font_size,
+            scale: 1.0,
+            bg_alpha: RaclettuiColor::alpha_byte(builder.bg_alpha),
         };
         renderer.resize(width, height);
         renderer.preload_ascii();
@@ -258,8 +288,10 @@ impl GridRenderer {
     /// Rasterizes printable ASCII of the regular face up front, so the first
     /// frames don't stall on glyph rendering.
     fn preload_ascii(&mut self) {
+        let mut buf = [0; 4];
         for ch in '!'..='~' {
-            let _ = self.atlas.lookup(&mut self.fonts, &self.device, &self.queue, ch, FontStyle::Regular, false);
+            let text = ch.encode_utf8(&mut buf);
+            let _ = self.atlas.lookup(&mut self.fonts, &self.device, &self.queue, text, FontStyle::Regular, false);
         }
     }
 
@@ -276,6 +308,18 @@ impl GridRenderer {
         (self.metrics.width, self.metrics.height)
     }
 
+    /// `(evictions, resets)` of the atlas, for tests.
+    #[cfg(test)]
+    pub fn atlas_stats(&self) -> (u32, u32) {
+        (self.atlas.evictions, self.atlas.resets)
+    }
+
+    /// Atlas glyph of every cell, for tests.
+    #[cfg(test)]
+    pub fn visible_glyphs(&self) -> impl Iterator<Item = u32> + '_ {
+        self.cells.iter().map(|cell| cell.glyph & GLYPH_BITS)
+    }
+
     /// Bytes of GPU memory used by the atlas, instance and uniform buffers.
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn gpu_memory(&self) -> u64 {
@@ -283,18 +327,25 @@ impl GridRenderer {
     }
 
     /// Resizes the grid to fit `width * height` pixels and clears it.
+    ///
+    /// The cells are kept if the number of columns and rows doesn't change,
+    /// e.g. when only the scale changed.
     pub fn resize(&mut self, width: u32, height: u32) {
         let (cols, rows) = grid_size(width, height, self.cell_size());
         let len = (cols * rows) as usize;
-        self.cols = cols;
-        self.rows = rows;
-        self.cells.clear();
-        self.cells.resize(len, self.blank);
-        self.text.clear();
-        self.text.resize(len, ' ' as u32);
+        if (cols, rows) != (self.cols, self.rows) || self.cells.len() != len {
+            self.cols = cols;
+            self.rows = rows;
+            self.cells.clear();
+            self.cells.resize(len, self.blank);
+            self.text.clear();
+            self.text.resize(len, ' ' as u32);
+            self.uniforms.cursor = NO_CURSOR;
+        }
         self.damage.clear();
         self.damage.resize(rows as usize, (0, cols));
         self.damaged = true;
+        self.full_redraw = true;
 
         if len > self.instance_capacity {
             // grow geometrically so repeated resizes don't reallocate every time
@@ -304,8 +355,34 @@ impl GridRenderer {
         self.uniforms.viewport = [width as f32, height as f32];
         self.uniforms.cell_size = [self.metrics.width as f32, self.metrics.height as f32];
         self.uniforms.cols = cols.max(1);
-        self.uniforms.cursor = NO_CURSOR;
         self.uniforms_dirty = true;
+    }
+
+    /// The scale glyphs are rasterized at.
+    pub fn scale(&self) -> f32 {
+        self.scale
+    }
+
+    /// Rasterizes glyphs for a new output scale. The cells keep their
+    /// content; call [`resize`](Self::resize) with the new buffer size after.
+    pub fn set_scale(&mut self, scale: f32) -> Result<(), Error> {
+        if scale == self.scale {
+            return Ok(());
+        }
+        self.fonts.set_font_size(self.base_font_size * scale)?;
+        self.scale = scale;
+        self.metrics = self.fonts.metrics;
+        let generation = self.atlas.generation + 1;
+        self.atlas = GlyphAtlas::new(&self.device, self.metrics.width, self.metrics.height);
+        self.atlas.generation = generation;
+        let m = self.metrics;
+        self.uniforms.cell_size = [m.width as f32, m.height as f32];
+        self.uniforms.lines[..3].copy_from_slice(&[m.underline_y as f32, m.strike_y as f32, m.stroke as f32]);
+        self.uniforms_dirty = true;
+        self.preload_ascii();
+        // re-resolve the glyphs of every cell in the new atlas
+        self.reset_atlas();
+        Ok(())
     }
 
     /// Resets every cell to a blank cell.
@@ -329,6 +406,12 @@ impl GridRenderer {
             _ => NO_CURSOR,
         };
         if self.uniforms.cursor != index {
+            // only the old and the new cursor cell need to be redrawn
+            for cell in [self.uniforms.cursor, index] {
+                if cell != NO_CURSOR {
+                    self.damage_cell(cell as usize);
+                }
+            }
             self.uniforms.cursor = index;
             self.uniforms_dirty = true;
         }
@@ -340,17 +423,18 @@ impl GridRenderer {
     /// leaves empty.
     pub fn set_ratatui_cell(&mut self, col: u32, row: u32, cell: &Cell) -> Result<(), Error> {
         let symbol = cell.symbol();
-        let Some(ch) = symbol.chars().next() else {
+        if symbol.is_empty() {
             // the trailing half of a wide character, already drawn
             return Ok(());
-        };
-        let wide = unicode_width::UnicodeWidthStr::width(symbol) > 1;
+        }
+        // ASCII (one byte) is never wide, skip the width lookup
+        let wide = symbol.len() > 1 && unicode_width::UnicodeWidthStr::width(symbol) > 1;
         let (fg, bg) = cell_colors(cell);
         let modifier = cell.modifier;
-        let fg_alpha = if modifier.contains(Modifier::DIM) { self.fg_alpha * 0.5 } else { self.fg_alpha };
-        let fg = fg.set_alpha(fg_alpha);
-        let bg = bg.set_alpha(self.bg_alpha);
-        self.set_cell(col, row, ch, wide, fg, bg, modifier)
+        let fg_alpha = if modifier.contains(Modifier::DIM) { self.dim_fg_alpha } else { self.fg_alpha };
+        let fg = fg.with_alpha_byte(fg_alpha);
+        let bg = bg.with_alpha_byte(self.bg_alpha);
+        self.set_symbol(col, row, symbol, wide, fg, bg, modifier)
     }
 
     /// Sets the character, colors and modifiers of a cell. Colors are used as is.
@@ -360,6 +444,23 @@ impl GridRenderer {
         col: u32,
         row: u32,
         ch: char,
+        wide: bool,
+        fg: RaclettuiColor,
+        bg: RaclettuiColor,
+        modifier: Modifier,
+    ) -> Result<(), Error> {
+        let mut buf = [0; 4];
+        self.set_symbol(col, row, ch.encode_utf8(&mut buf), wide, fg, bg, modifier)
+    }
+
+    /// Sets the symbol (a character or a grapheme cluster), colors and
+    /// modifiers of a cell. Colors are used as is.
+    #[allow(clippy::too_many_arguments)]
+    fn set_symbol(
+        &mut self,
+        col: u32,
+        row: u32,
+        symbol: &str,
         wide: bool,
         fg: RaclettuiColor,
         bg: RaclettuiColor,
@@ -378,45 +479,98 @@ impl GridRenderer {
         }
         // a wide character at the last column is drawn narrow
         let wide = wide && col + 1 < self.cols;
-        let glyphs = self.glyphs(ch, style, wide);
+        let glyphs = self.glyphs(symbol, style, wide);
         let (fg, bg) = (fg.pack(), bg.pack());
         let index = (row * self.cols + col) as usize;
-        let text = ch as u32 | (style as u32) << 21 | if wide { TEXT_WIDE } else { 0 };
+        let value = match symbol.as_bytes() {
+            [ascii] => u32::from(*ascii),
+            _ => {
+                let mut chars = symbol.chars();
+                match (chars.next(), chars.next()) {
+                    (Some(ch), None) => ch as u32,
+                    _ => self.intern(symbol) | TEXT_CLUSTER,
+                }
+            }
+        };
+        let text = value | (style as u32) << 21 | if wide { TEXT_WIDE } else { 0 };
 
         self.text[index] = text;
-        self.write(index, CellInstance { glyph: glyphs[0] | lines, fg, bg });
+        self.write(index, row, col, CellInstance { glyph: glyphs[0] | lines, fg, bg });
         if wide {
             self.text[index + 1] = text | TEXT_WIDE_RIGHT;
-            self.write(index + 1, CellInstance { glyph: glyphs[1] | lines, fg, bg });
+            self.write(index + 1, row, col + 1, CellInstance { glyph: glyphs[1] | lines, fg, bg });
         }
         Ok(())
     }
 
-    /// Atlas glyphs of `ch`, resetting the atlas if it is full.
-    fn glyphs(&mut self, ch: char, style: FontStyle, wide: bool) -> [u32; 2] {
-        let lookup = |this: &mut Self| {
-            this.atlas.lookup(&mut this.fonts, &this.device, &this.queue, ch, style, wide)
-        };
-        match lookup(self) {
-            Ok(glyphs) => glyphs,
-            Err(_) => {
-                self.reset_atlas();
-                lookup(self).unwrap_or([NO_GLYPH; 2])
-            }
+    /// Index of `cluster` in the cluster interner.
+    fn intern(&mut self, cluster: &str) -> u32 {
+        if let Some(&id) = self.cluster_ids.get(cluster) {
+            return id;
         }
+        if self.clusters.len() >= MAX_CLUSTERS {
+            self.compact_clusters();
+        }
+        let id = self.clusters.len() as u32;
+        self.clusters.push(Box::from(cluster));
+        self.cluster_ids.insert(Box::from(cluster), id);
+        id
+    }
+
+    /// Drops the interned clusters no cell shows anymore.
+    fn compact_clusters(&mut self) {
+        let old = std::mem::take(&mut self.clusters);
+        self.cluster_ids.clear();
+        for text in self.text.iter_mut().filter(|text| **text & TEXT_CLUSTER != 0) {
+            let cluster = &old[(*text & TEXT_VALUE) as usize];
+            let id = match self.cluster_ids.get(cluster) {
+                Some(&id) => id,
+                None => {
+                    let id = self.clusters.len() as u32;
+                    self.clusters.push(cluster.clone());
+                    self.cluster_ids.insert(cluster.clone(), id);
+                    id
+                }
+            };
+            *text = *text & !TEXT_VALUE | id;
+        }
+    }
+
+    /// Atlas glyphs of `symbol`. When the atlas is full, glyphs not on
+    /// screen are evicted; if that frees nothing the atlas is reset.
+    fn glyphs(&mut self, symbol: &str, style: FontStyle, wide: bool) -> [u32; 2] {
+        let lookup = |this: &mut Self| {
+            this.atlas.lookup(&mut this.fonts, &this.device, &this.queue, symbol, style, wide)
+        };
+        if let Ok(glyphs) = lookup(self) {
+            return glyphs;
+        }
+        if self.atlas.evict_unused(self.cells.iter().map(|cell| cell.glyph & GLYPH_BITS)) > 0
+            && let Ok(glyphs) = lookup(self)
+        {
+            return glyphs;
+        }
+        self.reset_atlas();
+        lookup(self).unwrap_or([NO_GLYPH; 2])
     }
 
     /// Empties the atlas and re-resolves the glyphs of every cell.
     fn reset_atlas(&mut self) {
         self.atlas.reset();
+        let mut buf = [0; 4];
         for index in 0..self.cells.len() {
             let text = self.text[index];
-            let ch = char::from_u32(text & 0x1F_FFFF).unwrap_or(' ');
+            let value = text & TEXT_VALUE;
+            let symbol: &str = if text & TEXT_CLUSTER != 0 {
+                &self.clusters[value as usize]
+            } else {
+                char::from_u32(value).unwrap_or(' ').encode_utf8(&mut buf)
+            };
             let style = FontStyle::ALL[(text >> 21 & 3) as usize];
             let wide = text & TEXT_WIDE != 0;
             let glyphs = self
                 .atlas
-                .lookup(&mut self.fonts, &self.device, &self.queue, ch, style, wide)
+                .lookup(&mut self.fonts, &self.device, &self.queue, symbol, style, wide)
                 .unwrap_or([NO_GLYPH; 2]);
             let glyph = if text & TEXT_WIDE_RIGHT != 0 { glyphs[1] } else { glyphs[0] };
             let cell = &mut self.cells[index];
@@ -424,17 +578,27 @@ impl GridRenderer {
         }
         self.damage.fill((0, self.cols));
         self.damaged = true;
+        self.full_redraw = true;
     }
 
     #[inline]
-    fn write(&mut self, index: usize, cell: CellInstance) {
+    fn write(&mut self, index: usize, row: u32, col: u32, cell: CellInstance) {
         if self.cells[index] == cell {
             return;
         }
         self.cells[index] = cell;
-        let row = index / self.cols as usize;
-        let col = (index % self.cols as usize) as u32;
-        let span = &mut self.damage[row];
+        self.damage_at(row, col);
+    }
+
+    #[inline]
+    fn damage_cell(&mut self, index: usize) {
+        let cols = self.cols.max(1) as usize;
+        self.damage_at((index / cols) as u32, (index % cols) as u32);
+    }
+
+    #[inline]
+    fn damage_at(&mut self, row: u32, col: u32) {
+        let span = &mut self.damage[row as usize];
         *span = (span.0.min(col), span.1.max(col + 1));
         self.damaged = true;
     }
@@ -445,11 +609,14 @@ impl GridRenderer {
     }
 
     /// Uploads the damaged cells and changed uniforms.
-    pub fn prepare(&mut self) {
+    ///
+    /// Returns `true` if the whole grid must be drawn, `false` if drawing
+    /// only the damaged cells over the previous frame is enough.
+    pub fn prepare(&mut self) -> bool {
         self.stats = FrameStats::default();
+        self.upload_ranges.clear();
         if self.damaged {
             let cols = self.cols as usize;
-            self.upload_ranges.clear();
             for (row, span) in self.damage.iter_mut().enumerate() {
                 if span.0 >= span.1 {
                     continue;
@@ -484,10 +651,13 @@ impl GridRenderer {
             self.bind_group = create_bind_group(&self.device, &self.bind_group_layout, &self.uniform_buffer, &self.atlas);
             self.bind_generation = self.atlas.generation;
         }
+        std::mem::take(&mut self.full_redraw)
     }
 
-    /// Records the draw call of the whole grid.
-    pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>) {
+    /// Records the draw calls of the frame: the whole grid if `full`,
+    /// otherwise only the cells damaged since the last frame (one instanced
+    /// draw per damaged range), for a target that keeps the previous frame.
+    pub fn draw(&mut self, pass: &mut wgpu::RenderPass<'_>, full: bool) {
         let len = self.cells.len() as u32;
         if len == 0 {
             return;
@@ -495,7 +665,17 @@ impl GridRenderer {
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &self.bind_group, &[]);
         pass.set_vertex_buffer(0, self.instance_buffer.slice(..u64::from(len) * size_of::<CellInstance>() as u64));
-        pass.draw(0..4, 0..len);
+        if full {
+            pass.draw(0..4, 0..len);
+            self.stats.drawn_cells = len as usize;
+        } else {
+            // instance_index includes the first instance, so the shader
+            // still derives the right cell positions
+            for &(start, end) in &self.upload_ranges {
+                pass.draw(0..4, start as u32..end as u32);
+                self.stats.drawn_cells += end - start;
+            }
+        }
     }
 }
 

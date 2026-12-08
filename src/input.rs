@@ -3,11 +3,14 @@
 
 use std::collections::VecDeque;
 use std::ffi::OsString;
+use std::os::fd::AsFd;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use wayland_client::{
     Connection, Dispatch, Proxy, QueueHandle, WEnum,
-    protocol::{wl_keyboard, wl_pointer, wl_seat},
+    event_created_child,
+    protocol::{wl_data_device, wl_data_offer, wl_keyboard, wl_pointer, wl_seat},
 };
 use xkbcommon::xkb::{self, compose, keysyms};
 
@@ -20,6 +23,12 @@ use crate::wayland::WaylandState;
 /// Events beyond this are dropped, oldest first, so an application that
 /// never reads its events doesn't grow the queue forever.
 const MAX_QUEUED_EVENTS: usize = 4096;
+
+/// Clipboard formats accepted for pasting, most preferred first.
+const TEXT_MIME_TYPES: [&str; 5] = ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain", "TEXT", "STRING"];
+
+/// How long pasting waits for the clipboard owner to send the data.
+const PASTE_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// Upper bound of repeats emitted at once after the application stalled.
 const MAX_REPEATS_AT_ONCE: u32 = 8;
@@ -75,6 +84,9 @@ enum Mapped {
 pub(crate) struct Input {
     keyboard: Option<wl_keyboard::WlKeyboard>,
     pointer: Option<wl_pointer::WlPointer>,
+    pub data_device: Option<wl_data_device::WlDataDevice>,
+    /// The current clipboard content, if any.
+    selection: Option<wl_data_offer::WlDataOffer>,
 
     xkb_context: xkb::Context,
     xkb_state: Option<xkb::State>,
@@ -105,6 +117,8 @@ impl Input {
         Self {
             keyboard: None,
             pointer: None,
+            data_device: None,
+            selection: None,
             xkb_context: xkb::Context::new(xkb::CONTEXT_NO_FLAGS),
             xkb_state: None,
             compose: None,
@@ -233,7 +247,14 @@ impl Input {
         Some(KeyEvent::new_with_kind_and_state(code, modifiers, kind, state))
     }
 
-    fn key_pressed(&mut self, key: u32) {
+    fn key_pressed(&mut self, key: u32, conn: &Connection) {
+        if self.is_paste_shortcut(key) {
+            // like a terminal, the paste shortcut is not reported as a key
+            if let Some(text) = self.read_clipboard(conn) {
+                self.push(Event::Paste(text));
+            }
+            return;
+        }
         // the repeat is replaced here, so a fresh press is detected before that
         if let Some(event) = self.key_event(key, KeyEventKind::Press) {
             self.push(Event::Key(event));
@@ -246,6 +267,55 @@ impl Input {
             key,
             next: Instant::now() + Duration::from_millis(self.repeat_delay.max(0) as u64),
         });
+    }
+
+    /// Ctrl+Shift+V or Shift+Insert, the usual paste shortcuts of terminals.
+    fn is_paste_shortcut(&self, key: u32) -> bool {
+        let Some(state) = &self.xkb_state else {
+            return false;
+        };
+        let keysym = state.key_get_one_sym(xkb::Keycode::new(key + 8)).raw();
+        let modifiers = self.modifiers();
+        let ctrl_shift = KeyModifiers::CONTROL | KeyModifiers::SHIFT;
+        (modifiers == ctrl_shift && matches!(keysym, keysyms::KEY_v | keysyms::KEY_V))
+            || (modifiers == KeyModifiers::SHIFT && keysym == keysyms::KEY_Insert)
+    }
+
+    /// Reads the clipboard as text, waiting at most [`PASTE_TIMEOUT`] for its owner.
+    fn read_clipboard(&self, conn: &Connection) -> Option<String> {
+        let offer = self.selection.as_ref()?;
+        let mime = {
+            let offered = offer.data::<OfferedMimeTypes>()?.0.lock().ok()?;
+            TEXT_MIME_TYPES.into_iter().find(|mime| offered.iter().any(|m| m == mime))?
+        };
+        let (read, write) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC).ok()?;
+        offer.receive(mime.to_string(), write.as_fd());
+        // the compositor passes the write end on, close ours so reading ends
+        drop(write);
+        conn.flush().ok()?;
+
+        let deadline = Instant::now() + PASTE_TIMEOUT;
+        let mut data = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let timeout = rustix::event::Timespec::try_from(remaining).ok()?;
+            let mut fds = [rustix::event::PollFd::new(&read, rustix::event::PollFlags::IN)];
+            match rustix::event::poll(&mut fds, Some(&timeout)) {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(rustix::io::Errno::INTR) => continue,
+                Err(_) => break,
+            }
+            match rustix::io::read(&read, &mut buf) {
+                Ok(0) => break,
+                Ok(n) => data.extend_from_slice(&buf[..n]),
+                Err(rustix::io::Errno::INTR | rustix::io::Errno::AGAIN) => continue,
+                Err(_) => break,
+            }
+        }
+        let text = String::from_utf8_lossy(&data).into_owned();
+        (!text.is_empty()).then_some(text)
     }
 
     fn key_released(&mut self, key: u32) {
@@ -534,7 +604,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandState {
         _: &wl_keyboard::WlKeyboard,
         event: wl_keyboard::Event,
         _: &(),
-        _: &Connection,
+        conn: &Connection,
         _: &QueueHandle<Self>,
     ) {
         let input = &mut state.input;
@@ -549,7 +619,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandState {
                 input.push(Event::FocusLost);
             }
             wl_keyboard::Event::Key { key, state: WEnum::Value(key_state), .. } => match key_state {
-                wl_keyboard::KeyState::Pressed => input.key_pressed(key),
+                wl_keyboard::KeyState::Pressed => input.key_pressed(key, conn),
                 wl_keyboard::KeyState::Released => input.key_released(key),
                 _ => {}
             },
@@ -566,6 +636,53 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandState {
                 }
             }
             _ => {}
+        }
+    }
+}
+
+/// MIME types offered by a clipboard / drag and drop offer.
+#[derive(Debug, Default)]
+pub(crate) struct OfferedMimeTypes(Mutex<Vec<String>>);
+
+impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandState {
+    fn event(
+        state: &mut Self,
+        _: &wl_data_device::WlDataDevice,
+        event: wl_data_device::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_data_device::Event::Selection { id } => {
+                if let Some(old) = std::mem::replace(&mut state.input.selection, id) {
+                    old.destroy();
+                }
+            }
+            // drag and drop is not supported, release its offers right away
+            wl_data_device::Event::Enter { id: Some(offer), .. } => offer.destroy(),
+            _ => {}
+        }
+    }
+
+    event_created_child!(WaylandState, wl_data_device::WlDataDevice, [
+        wl_data_device::EVT_DATA_OFFER_OPCODE => (wl_data_offer::WlDataOffer, OfferedMimeTypes::default()),
+    ]);
+}
+
+impl Dispatch<wl_data_offer::WlDataOffer, OfferedMimeTypes> for WaylandState {
+    fn event(
+        _: &mut Self,
+        _: &wl_data_offer::WlDataOffer,
+        event: wl_data_offer::Event,
+        mime_types: &OfferedMimeTypes,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_data_offer::Event::Offer { mime_type } = event
+            && let Ok(mut mime_types) = mime_types.0.lock()
+        {
+            mime_types.push(mime_type);
         }
     }
 }

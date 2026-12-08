@@ -1155,7 +1155,7 @@ checksum = "69cdb34c158ceb288df11e18b4bd39de994f6657d83847bdffdbd7f346754b0f"
 
 [[package]]
 name = "raclettui"
-version = "0.5.0"
+version = "0.5.5"
 dependencies = [
  "bitflags 2.11.0",
  "bytemuck",
@@ -1170,6 +1170,7 @@ dependencies = [
  "unicode-width",
  "wayland-backend",
  "wayland-client",
+ "wayland-protocols",
  "wayland-protocols-wlr",
  "wgpu",
  "xkbcommon",

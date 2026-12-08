@@ -52,7 +52,10 @@ impl ratatui_core::backend::Backend for WgpuWindow {
     fn window_size(&mut self) -> Result<WindowSize, Self::Error> {
         Ok(WindowSize {
             columns_rows: self.size()?,
-            pixels: Size::new(self.width() as u16, self.height() as u16),
+            pixels: {
+                let (width, height) = self.physical_size();
+                Size::new(width.min(u16::MAX.into()) as u16, height.min(u16::MAX.into()) as u16)
+            },
         })
     }
 

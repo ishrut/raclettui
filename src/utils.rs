@@ -5,7 +5,13 @@ use crate::Error;
 /// Rendering happens in the non-sRGB variant of the surface format: colors
 /// stay sRGB encoded and alpha is premultiplied in that space, which is how
 /// Wayland compositors interpret buffers.
-pub fn wgpu_get_surface_config(surface: &wgpu::Surface, adapter: &wgpu::Adapter, width: u32, height: u32) -> Result<wgpu::SurfaceConfiguration, Error> {
+pub fn wgpu_get_surface_config(
+    surface: &wgpu::Surface,
+    adapter: &wgpu::Adapter,
+    width: u32,
+    height: u32,
+    copy_dst: bool,
+) -> Result<wgpu::SurfaceConfiguration, Error> {
     let caps = surface.get_capabilities(adapter);
 
     // an empty capability list means the adapter cannot present to this surface
@@ -33,8 +39,14 @@ pub fn wgpu_get_surface_config(surface: &wgpu::Surface, adapter: &wgpu::Adapter,
         wgpu::PresentMode::Fifo
     };
 
+    // incremental rendering copies a persistent texture into the swapchain
+    let mut usage = wgpu::TextureUsages::RENDER_ATTACHMENT;
+    if copy_dst && caps.usages.contains(wgpu::TextureUsages::COPY_DST) {
+        usage |= wgpu::TextureUsages::COPY_DST;
+    }
+
     Ok(wgpu::SurfaceConfiguration {
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        usage,
         format,
         width,
         height,

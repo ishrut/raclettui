@@ -4,7 +4,7 @@ All notable changes to this project are documented in this file. The format
 is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the
 project follows [Semantic Versioning](https://semver.org/).
 
-## [0.5.0] - unreleased
+## [0.5.5] - 2026-12-08
 
 ### Changed
 
@@ -44,9 +44,30 @@ project follows [Semantic Versioning](https://semver.org/).
   emoji.
 - Procedurally drawn box drawing characters, block elements, braille and
   powerline separators.
-- `WgpuWindow::cell_size`.
+- `WgpuWindow::cell_size`, `physical_size` and `scale_factor`.
+- Fractional (`wp_fractional_scale_v1` + `wp_viewporter`) and integer output
+  scales: glyphs are rasterized at the scaled size.
+- Grapheme clusters (combining marks, emoji ZWJ sequences, flags, variation
+  selectors) are shaped within their cell.
+- Clipboard paste with Ctrl+Shift+V / Shift+Insert as `Event::Paste`.
+- Procedurally drawn double, dashed and diagonal box drawing lines; light
+  line thickness follows the font's own box drawing glyphs.
+- `WindowBuilder::set_text_gamma` to thicken thin text on dark backgrounds.
+- `WindowBuilder::set_incremental_rendering` to draw only changed cells into
+  a persistent texture.
+- Missing characters fall back to any installed font that has them.
+
+### Removed
+
+- **Breaking:** `RaclettuiColor::premultiply_alpha`, a leftover of the CPU
+  backend.
 
 ### Fixed
+
+- Drawing no longer blocks while the surface is hidden and the compositor
+  sends no frame callbacks.
+- When the glyph atlas is full, glyphs that are not on screen are evicted
+  instead of re-rasterizing everything.
 
 - `WindowBuilder::set_anchor` combines anchors instead of replacing the
   previous one.
@@ -56,5 +77,5 @@ project follows [Semantic Versioning](https://semver.org/).
 
 Previous release.
 
-[0.5.0]: https://github.com/ishrut/raclettui/compare/v0.4.0...HEAD
+[0.5.5]: https://github.com/ishrut/raclettui/compare/v0.4.0...v0.5.5
 [0.4.0]: https://github.com/ishrut/raclettui/releases/tag/v0.4.0

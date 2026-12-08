@@ -18,13 +18,13 @@
 - [x] Benchmarks: `cargo test --release --lib bench -- --ignored --nocapture` (offscreen), `examples/loop_bench.rs` (real window), snapshot test for checking output by eye
 
 ### Follow-ups
-- [ ] Procedural double line box drawing (`═║╔╗╚╝` and junctions), dashed lines, diagonals
-- [ ] Least-recently-used eviction instead of resetting the whole atlas when it is full
-- [ ] Use fontconfig for fallback fonts instead of a fixed family list
-- [ ] Optional text contrast / gamma adjustment (thin text on dark backgrounds)
-- [ ] Don't block in `render` while the surface is hidden and no frame callback arrives
-- [ ] Optional persistent offscreen target so the GPU only redraws damaged cells (saves GPU time on large windows, costs one surface sized texture + a copy)
-- [ ] Run all examples and compare against `assets/demo.png`
+- [x] Procedural double line box drawing (`═║╔╗╚╝` and junctions), dashed lines, diagonals
+- [x] Eviction instead of resetting the whole atlas when it is full: glyphs not on screen are evicted and their slots reused
+- [x] Fallback fonts beyond the fixed family list: coverage scan of every installed face (monospace / regular first), cached per character; no fontconfig C dependency
+- [x] Optional text gamma adjustment (`WindowBuilder::set_text_gamma`)
+- [x] Don't block in `render` while the surface is hidden: after 100 ms without a frame callback, renders are deferred until one arrives
+- [x] Optional persistent offscreen target so the GPU only redraws damaged cells (`WindowBuilder::set_incremental_rendering`, off by default: -30% GPU time for small updates at 1080p, +8 MiB, slower full redraws, no gain for bars)
+- [x] Compare against `assets/demo.png` (`quickstart_snapshot` test): same layout and colors; box lines follow the font's own `─` thickness
 
 ### Events
 - [x] `WindowEventQueue::drain`: use `std::mem::take` instead of `drain(..).collect()`
@@ -32,11 +32,11 @@
 
 ### Other
 - [x] Client side key repeat using `wl_keyboard.repeat_info`
-- [ ] HiDPI / fractional scale support (rasterize glyphs at the scaled size)
+- [x] HiDPI / fractional scale support (`wp_fractional_scale_v1` + `wp_viewporter`, integer `preferred_buffer_scale` fallback, glyphs rasterized at the scaled size)
 - [x] Draw a cursor at the position set by `Frame::set_cursor_position`
-- [ ] Grapheme cluster handling for the backend (combining marks; would need `rustybuzz`)
-- [ ] Popup window widget
-- [ ] Vulkan backend libraries in nix
+- [x] Grapheme cluster handling (combining marks, emoji ZWJ sequences, flags, variation selectors) with the swash shaper
+- [x] ~~Popup window widget~~: left to applications, which can open more layer surfaces with their own `WindowBuilder` and read each with `WgpuWindow::event_reader`
+- [x] Vulkan backend libraries in nix (`vulkan-loader` on `LD_LIBRARY_PATH` in the dev shell)
 
 ## Event API: mirror crossterm
 
@@ -89,7 +89,7 @@ Positions are in cells (`column`, `row`), never pixels.
 - [x] Shift+Tab → `BackTab` with `SHIFT`; uppercase `Char` keeps `SHIFT`, like crossterm
 - [x] Use `key_get_utf8` + an xkb compose table instead of `keysym_to_utf32` (dead keys and compose sequences)
 - [x] Client side key repeat from `wl_keyboard.repeat_info`, emitted as `KeyEventKind::Repeat` from `poll` / `read`
-- [ ] Clipboard paste (`wl_data_device`) → `Event::Paste` (later)
+- [x] Clipboard paste (`wl_data_device`) → `Event::Paste` on Ctrl+Shift+V / Shift+Insert
 
 ### 5. Docs and examples
 - [x] Rewrite the `events.rs` / `lib.rs` docs and the `menu` example around `poll` / `read`
@@ -99,7 +99,7 @@ Positions are in cells (`column`, `row`), never pixels.
 
 ### Bugs
 - [x] `WindowBuilder::set_anchor` replaces the anchor (`self.anchors = anchor`) but the docs and examples chain it to combine edges, use `|=`
-- [ ] A configure event while idle doesn't set `needs_redraw`, so a resize waits for an unrelated frame callback
+- [x] A configure event while idle doesn't set `needs_redraw`, so a resize waits for an unrelated frame callback (resizes are applied on the next draw, frame waits time out)
 - [x] `init_cpu` / `init_wgpu` are still used in `lib.rs`, `events.rs` and `builder.rs` docs and the `bar` / `menu` / `wgpu_grid` / `wgpu_ratatui` examples, rename to `build()`
 - [x] `src/render.rs` doesn't compile yet (`quad_shader`, `surface_config`, `QuadVertex` undefined), `window.rs` still uses `grid_renderer.grid` / `font_system`
 
@@ -111,6 +111,6 @@ Positions are in cells (`column`, `row`), never pixels.
 - [x] Remove duplicated state (`fg_alpha`, `bg_alpha`, `cell_width`, `cell_height` in both `GridRenderer` and `TerminalGrid`)
 
 ### Cleanup
-- [ ] Remove CPU backend leftovers: `premultiply_alpha` (`get_font` / fontdue and wl_shm are gone)
+- [x] Remove CPU backend leftovers: `premultiply_alpha`, `get_font` / fontdue, wl_shm
 - [x] Delete `src/old_render.rs` and the empty `examples/new_render.rs` once the new renderer is at parity
 - [x] Release keyboard / pointer when `wl_seat` capabilities are removed

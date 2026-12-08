@@ -17,7 +17,8 @@ struct Uniforms {
     // atlas slots per texture row
     slots_per_row: u32,
     _pad: u32,
-    // underline y, strikethrough y, line thickness (pixels, cell local), unused
+    // underline y, strikethrough y, line thickness (pixels, cell local),
+    // inverse text gamma
     lines: vec4<f32>,
 }
 
@@ -91,7 +92,9 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         let a = texel.a * in.fg.a;
         color = over(vec4<f32>(texel.rgb * a, a), color);
     } else if (in.glyph & SLOT_MASK) != 0u {
-        let coverage = textureLoad(mask_atlas, in.slot_origin + local, 0).r * in.fg.a;
+        let raw = textureLoad(mask_atlas, in.slot_origin + local, 0).r;
+        // pow(0, y) is undefined in WGSL
+        let coverage = select(pow(raw, u.lines.w), 0.0, raw <= 0.0) * in.fg.a;
         color = over(vec4<f32>(in.fg.rgb * coverage, coverage), color);
     }
 

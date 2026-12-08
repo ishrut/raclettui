@@ -40,7 +40,8 @@
 //! - Mouse and focus events are always reported, there is no
 //!   `EnableMouseCapture` / `EnableFocusChange`.
 //! - [`Event::Closed`] is emitted when the compositor closes the layer surface.
-//! - [`Event::Paste`] is not emitted yet.
+//! - Ctrl+Shift+V and Shift+Insert paste the clipboard as [`Event::Paste`],
+//!   like the paste shortcut of a terminal with bracketed paste enabled.
 //! - Keyboard enhancement flags are set once with
 //!   [`WindowBuilder::set_keyboard_enhancement_flags`](crate::WindowBuilder::set_keyboard_enhancement_flags)
 //!   instead of `PushKeyboardEnhancementFlags`. Without
@@ -152,7 +153,7 @@ pub enum Event {
     Key(KeyEvent),
     /// A single mouse event with additional pressed modifiers.
     Mouse(MouseEvent),
-    /// A string that was pasted into the window. Not emitted yet.
+    /// Text pasted from the clipboard with Ctrl+Shift+V or Shift+Insert.
     Paste(String),
     /// The window was resized to `(columns, rows)` cells.
     ///

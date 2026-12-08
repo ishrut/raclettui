@@ -40,8 +40,17 @@ impl RaclettuiColor {
 
     /// Returns the color with its alpha replaced by `alpha` (`0.0..=1.0`).
     pub fn set_alpha(self, alpha: f32) -> Self {
-        let a = (alpha.clamp(0.0, 1.0) * 255.).floor() as u8;
-        Self(self.0, self.1, self.2, a)
+        self.with_alpha_byte(Self::alpha_byte(alpha))
+    }
+
+    /// `alpha` (`0.0..=1.0`) as a byte, as used by [`set_alpha`](Self::set_alpha).
+    pub(crate) fn alpha_byte(alpha: f32) -> u8 {
+        (alpha.clamp(0.0, 1.0) * 255.).floor() as u8
+    }
+
+    /// Returns the color with its alpha byte replaced by `alpha`.
+    pub(crate) fn with_alpha_byte(self, alpha: u8) -> Self {
+        Self(self.0, self.1, self.2, alpha)
     }
 
     /// Packs the color into a little endian `u32` (`r` in the lowest byte),
@@ -66,17 +75,6 @@ impl RaclettuiColor {
         } else {
             ((v + 0.055) / 1.055).powf(2.4)
         }
-    }
-
-    /// Returns the color with alpha `alpha` (`0.0..=1.0`) and the color
-    /// components premultiplied by it, as expected by Wayland shm buffers.
-    pub fn premultiply_alpha(self, alpha: f32) -> Self {
-        let alpha = alpha.clamp(0.0, 1.0);
-        let r = (self.0 as f32 * alpha).floor() as u8;
-        let g = (self.1 as f32 * alpha).floor() as u8;
-        let b = (self.2 as f32 * alpha).floor() as u8;
-        let a = (alpha * 255.).floor() as u8;
-        Self(r, g, b, a)
     }
 
     /// Returns the `(r, g, b, a)` components.
@@ -242,7 +240,6 @@ mod tests {
     fn alpha_is_clamped() {
         let c = RaclettuiColor::from_rgb(200, 100, 50);
         assert_eq!(c.set_alpha(2.0).to_rgba().3, 255);
-        assert_eq!(c.premultiply_alpha(-1.0).to_rgba(), (0, 0, 0, 0));
-        assert_eq!(c.premultiply_alpha(0.5).to_rgba(), (100, 50, 25, 127));
+        assert_eq!(c.set_alpha(-1.0).to_rgba().3, 0);
     }
 }

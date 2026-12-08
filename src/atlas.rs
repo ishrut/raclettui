@@ -7,7 +7,9 @@
 //! glyphs into a separate RGBA texture that is only grown once one is used.
 //!
 //! Both textures grow by doubling their height. When they can't grow any
-//! further the atlas is reset and the renderer re-resolves the visible cells.
+//! further, the slots of glyphs that are not on screen are evicted and
+//! reused (see [`GlyphAtlas::evict_unused`]); only if the visible glyphs
+//! alone fill the atlas is it reset completely.
 
 use std::collections::HashMap;
 
@@ -43,8 +45,10 @@ struct AtlasTexture {
     /// Height in slot rows.
     rows: u32,
     max_rows: u32,
-    /// Next free slot.
+    /// Next never used slot.
     next: u32,
+    /// Evicted slots, reused before `next`.
+    free: Vec<u32>,
 }
 
 impl AtlasTexture {
@@ -63,11 +67,34 @@ impl AtlasTexture {
         });
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         let bytes_per_pixel = format.block_copy_size(None).unwrap_or(1);
-        Self { texture, view, format, bytes_per_pixel, rows, max_rows, next: 0 }
+        Self { texture, view, format, bytes_per_pixel, rows, max_rows, next: 0, free: Vec::new() }
     }
 
     fn capacity(&self, slots_per_row: u32) -> u32 {
         self.rows * slots_per_row
+    }
+
+    /// Hands out a free slot, growing the texture if needed. Increments
+    /// `generation` when the texture is replaced.
+    fn alloc(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        cell_h: u32,
+        slots_per_row: u32,
+        generation: &mut u64,
+    ) -> Result<u32, AtlasFull> {
+        if let Some(slot) = self.free.pop() {
+            return Ok(slot);
+        }
+        while self.next >= self.capacity(slots_per_row) {
+            if !self.grow(device, queue, cell_h) {
+                return Err(AtlasFull);
+            }
+            *generation += 1;
+        }
+        self.next += 1;
+        Ok(self.next - 1)
     }
 
     /// Doubles the height, keeping the existing slots. Returns `false` at the maximum size.
@@ -104,8 +131,14 @@ pub(crate) struct GlyphAtlas {
     /// Packed glyph words of the (one or two) cells of other characters,
     /// keyed by `char | style << 21`.
     map: HashMap<u32, [u32; 2]>,
+    /// Packed glyph words of grapheme clusters (more than one character),
+    /// keyed by the cluster and `style << 1 | wide`.
+    clusters: HashMap<(Box<str>, u8), [u32; 2]>,
     /// Incremented whenever a texture is replaced, so bind groups can be rebuilt.
     pub generation: u64,
+    /// Number of evictions and full resets, for tests.
+    pub evictions: u32,
+    pub resets: u32,
 }
 
 impl GlyphAtlas {
@@ -133,7 +166,10 @@ impl GlyphAtlas {
             cell_h,
             ascii: Box::new([UNRESOLVED; 512]),
             map: HashMap::new(),
+            clusters: HashMap::new(),
             generation: 0,
+            evictions: 0,
+            resets: 0,
         }
     }
 
@@ -160,40 +196,105 @@ impl GlyphAtlas {
 
     /// Forgets every glyph. All packed glyph words handed out before are invalid.
     pub fn reset(&mut self) {
+        self.resets += 1;
         self.ascii.fill(UNRESOLVED);
         self.map.clear();
+        self.clusters.clear();
         self.mask.next = 1;
+        self.mask.free.clear();
         self.color.next = 0;
+        self.color.free.clear();
     }
 
-    /// Packed glyph words of the cell(s) showing `ch` in `style`: one for a
-    /// narrow character (the second is [`NO_GLYPH`]), two for a wide one.
+    /// Evicts every glyph whose slot is not used by one of the packed glyph
+    /// words in `live` (the cells on screen), making its slot reusable.
+    /// Returns the number of evicted slots.
+    pub fn evict_unused(&mut self, live: impl Iterator<Item = u32>) -> usize {
+        self.evictions += 1;
+        let mut live_mask = vec![false; self.mask.next as usize];
+        let mut live_color = vec![false; self.color.next as usize];
+        for glyph in live {
+            let slot = (glyph & SLOT_MASK) as usize;
+            if glyph & GLYPH_COLOR != 0 {
+                if let Some(live) = live_color.get_mut(slot) {
+                    *live = true;
+                }
+            } else if slot != 0
+                && let Some(live) = live_mask.get_mut(slot)
+            {
+                *live = true;
+            }
+        }
+        let is_live = |glyph: u32| {
+            let slot = (glyph & SLOT_MASK) as usize;
+            match glyph {
+                NO_GLYPH => true,
+                _ if glyph & GLYPH_COLOR != 0 => live_color.get(slot).copied().unwrap_or(false),
+                _ => live_mask.get(slot).copied().unwrap_or(false),
+            }
+        };
+        for entry in self.ascii.iter_mut() {
+            if *entry != UNRESOLVED && !is_live(*entry) {
+                *entry = UNRESOLVED;
+            }
+        }
+        self.map.retain(|_, glyphs| glyphs.iter().all(|&glyph| is_live(glyph)));
+        self.clusters.retain(|_, glyphs| glyphs.iter().all(|&glyph| is_live(glyph)));
+
+        let before = self.mask.free.len() + self.color.free.len();
+        self.mask.free = (1..self.mask.next).filter(|&slot| !live_mask[slot as usize]).collect();
+        self.color.free = (0..self.color.next).filter(|&slot| !live_color[slot as usize]).collect();
+        // hand out low slots first
+        self.mask.free.reverse();
+        self.color.free.reverse();
+        (self.mask.free.len() + self.color.free.len()).saturating_sub(before)
+    }
+
+    /// Packed glyph words of the cell(s) showing `text` (one character or a
+    /// grapheme cluster) in `style`: one for a narrow symbol (the second is
+    /// [`NO_GLYPH`]), two for a wide one.
     #[inline]
     pub fn lookup(
         &mut self,
         fonts: &mut FontSet,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        ch: char,
+        text: &str,
         style: FontStyle,
         wide: bool,
     ) -> Result<[u32; 2], AtlasFull> {
-        // ASCII fast path, no hashing
-        if !wide && (ch as u32) < 128 {
-            let index = (style as usize) << 7 | ch as usize;
+        // ASCII fast path: no hashing, no UTF-8 decoding
+        if let [byte] = text.as_bytes()
+            && !wide
+        {
+            let index = (style as usize) << 7 | usize::from(*byte);
             let glyph = self.ascii[index];
             if glyph != UNRESOLVED {
                 return Ok([glyph, NO_GLYPH]);
             }
-            let [glyph, _] = self.insert(fonts, device, queue, ch, style, 1)?;
+            let [glyph, _] = self.insert(fonts, device, queue, text, style, 1)?;
             self.ascii[index] = glyph;
             return Ok([glyph, NO_GLYPH]);
+        }
+        let cells = if wide { 2 } else { 1 };
+        let mut chars = text.chars();
+        let Some(ch) = chars.next() else {
+            return Ok([NO_GLYPH; 2]);
+        };
+        if chars.next().is_some() {
+            let key = (Box::from(text), (style as u8) << 1 | u8::from(wide));
+            if let Some(glyphs) = self.clusters.get(&key) {
+                return Ok(*glyphs);
+            }
+            let glyphs = self.insert(fonts, device, queue, text, style, cells)?;
+            self.clusters.insert(key, glyphs);
+            return Ok(glyphs);
         }
         let key = ch as u32 | (style as u32) << 21 | u32::from(wide) << 31;
         if let Some(glyphs) = self.map.get(&key) {
             return Ok(*glyphs);
         }
-        let glyphs = self.insert(fonts, device, queue, ch, style, if wide { 2 } else { 1 })?;
+        let glyphs = self.insert(fonts, device, queue, text, style, cells)?;
         self.map.insert(key, glyphs);
         Ok(glyphs)
     }
@@ -203,31 +304,35 @@ impl GlyphAtlas {
         fonts: &mut FontSet,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        ch: char,
+        text: &str,
         style: FontStyle,
         cells: u32,
     ) -> Result<[u32; 2], AtlasFull> {
-        if ch == ' ' {
+        if text == " " {
             return Ok([NO_GLYPH; 2]);
         }
-        let raster = fonts.rasterize(ch, style, cells);
+        let raster = fonts.rasterize(text, style, cells);
         if raster.is_empty() {
             return Ok([NO_GLYPH; 2]);
         }
         let (cell_w, cell_h, slots_per_row) = (self.cell_w, self.cell_h, self.slots_per_row);
         let (atlas, flag) = if raster.color { (&mut self.color, GLYPH_COLOR) } else { (&mut self.mask, 0) };
-        while atlas.next + cells > atlas.capacity(slots_per_row) {
-            if !atlas.grow(device, queue, cell_h) {
-                return Err(AtlasFull);
+        let mut slots = [0; 2];
+        for i in 0..cells as usize {
+            match atlas.alloc(device, queue, cell_h, slots_per_row, &mut self.generation) {
+                Ok(slot) => slots[i] = slot,
+                Err(full) => {
+                    // give back the first half of a wide glyph
+                    atlas.free.extend_from_slice(&slots[..i]);
+                    return Err(full);
+                }
             }
-            self.generation += 1;
         }
 
         let mut glyphs = [NO_GLYPH; 2];
         let stride = cells * cell_w * atlas.bytes_per_pixel;
         for (cell, glyph) in glyphs.iter_mut().enumerate().take(cells as usize) {
-            let slot = atlas.next;
-            atlas.next += 1;
+            let slot = slots[cell];
             queue.write_texture(
                 wgpu::TexelCopyTextureInfo {
                     texture: &atlas.texture,

@@ -1,2 +1,5 @@
 /target
 /fonts/*
+# snapshot test output
+/snapshot.png
+/quickstart.png

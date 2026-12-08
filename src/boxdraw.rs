@@ -5,10 +5,10 @@
 //! leaves gaps or overlaps between neighbouring cells. Drawing them from the
 //! cell size guarantees that borders, bars and canvases join seamlessly.
 
-/// Arm weights of the light / heavy box drawing characters, indexed from
-/// U+2500. Each entry is `[left, right, up, down]` with 0 = none, 1 = light,
-/// 2 = heavy. `None` marks characters left to the font (dashed lines,
-/// double lines, diagonals).
+/// Arm weights of the box drawing line characters, indexed from U+2500.
+/// Each entry is `[left, right, up, down]` with 0 = none, 1 = light,
+/// 2 = heavy, 3 = double. `None` marks characters drawn by other functions
+/// (dashed lines, rounded corners, diagonals).
 #[rustfmt::skip]
 const LINES: [Option<[u8; 4]>; 0x80] = {
     const N: Option<[u8; 4]> = None;
@@ -37,10 +37,16 @@ const LINES: [Option<[u8; 4]>; 0x80] = {
         a(1,2,2,1), a(2,1,1,2), a(1,2,1,2), a(2,2,2,1),
         a(2,2,1,2), a(2,1,2,2), a(1,2,2,2), a(2,2,2,2),
         N, N, N, N,
-        // 2550 double lines, left to the font
-        N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N,
-        // 2560 double lines, 256D-2570 rounded corners (handled separately)
-        N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N,
+        // 2550 ═ ║ ╒ ╓ ╔ ╕ ╖ ╗ ╘ ╙ ╚ ╛ ╜ ╝ ╞ ╟
+        a(3,3,0,0), a(0,0,3,3), a(0,3,0,1), a(0,1,0,3),
+        a(0,3,0,3), a(3,0,0,1), a(1,0,0,3), a(3,0,0,3),
+        a(0,3,1,0), a(0,1,3,0), a(0,3,3,0), a(3,0,1,0),
+        a(1,0,3,0), a(3,0,3,0), a(0,3,1,1), a(0,1,3,3),
+        // 2560 ╠ ╡ ╢ ╣ ╤ ╥ ╦ ╧ ╨ ╩ ╪ ╫ ╬ ╭ ╮ ╯
+        a(0,3,3,3), a(3,0,1,1), a(1,0,3,3), a(3,0,3,3),
+        a(3,3,0,1), a(1,1,0,3), a(3,3,0,3), a(3,3,1,0),
+        a(1,1,3,0), a(3,3,3,0), a(3,3,1,1), a(1,1,3,3),
+        a(3,3,3,3), N, N, N,
         // 2570 ╰ ╱ ╲ ╳ ╴ ╵ ╶ ╷ ╸ ╹ ╺ ╻ ╼ ╽ ╾ ╿
         N, N, N, N,
         a(1,0,0,0), a(0,0,1,0), a(0,1,0,0), a(0,0,0,1),
@@ -105,6 +111,8 @@ pub(crate) fn render(ch: char, w: u32, h: u32, stroke: u32) -> Option<Vec<u8>> {
     let mut canvas = Canvas::new(w, h);
     match c {
         0x256D..=0x2570 => rounded_corner(&mut canvas, c, stroke),
+        0x2504..=0x250B | 0x254C..=0x254F => dashed(&mut canvas, c, stroke),
+        0x2571..=0x2573 => diagonal(&mut canvas, c, stroke),
         0x2500..=0x257F => lines(&mut canvas, LINES[(c - 0x2500) as usize]?, stroke),
         0x2580..=0x259F => block(&mut canvas, c),
         0x2800..=0x28FF => braille(&mut canvas, c),
@@ -119,39 +127,159 @@ fn band(len: u32, t: u32) -> i32 {
     (len / 2) as i32 - (t / 2) as i32
 }
 
-fn lines(canvas: &mut Canvas, arms: [u8; 4], stroke: u32) {
-    let thickness = |weight: u8| match weight {
-        0 => 0,
-        1 => stroke,
-        _ => stroke * 2,
-    };
-    let [left, right, up, down] = arms.map(thickness);
-    let (w, h) = (canvas.w as i32, canvas.h as i32);
-    // every arm reaches across the central square of the thickest line, so
-    // arms of different weights join without gaps
-    let widest = left.max(right).max(up).max(down);
-    let (cx0, cy0) = (band(canvas.w, widest), band(canvas.h, widest));
-    let (cx1, cy1) = (cx0 + widest as i32, cy0 + widest as i32);
+/// Thickness of a light (1) or heavy (2) line.
+fn thickness(weight: u8, stroke: u32) -> u32 {
+    if weight == 2 { stroke * 2 } else { stroke }
+}
 
-    let (cw, ch) = (canvas.w, canvas.h);
-    let hband = |t: u32| (band(ch, t), band(ch, t) + t as i32);
-    let vband = |t: u32| (band(cw, t), band(cw, t) + t as i32);
-    if left > 0 {
-        let (y0, y1) = hband(left);
-        canvas.rect(0, y0, cx1, y1, 255);
+/// Lines crossing an axis, as seen along it.
+#[derive(Clone, Copy)]
+enum Crossing {
+    None,
+    /// One line covering `[start, end)`.
+    Single(i32, i32),
+    /// Two lines of thickness `t` starting at `start` and `start + 2t`.
+    Double { start: i32, t: i32, through: bool },
+}
+
+impl Crossing {
+    /// The lines drawn by the perpendicular arms `neg` / `pos`, centered in `len`.
+    fn new(neg: u8, pos: u8, len: u32, stroke: u32) -> Self {
+        if neg == 3 || pos == 3 {
+            let start = band(len, 3 * stroke);
+            Self::Double { start, t: stroke as i32, through: neg > 0 && pos > 0 }
+        } else if neg.max(pos) > 0 {
+            let t = thickness(neg.max(pos), stroke);
+            Self::Single(band(len, t), band(len, t) + t as i32)
+        } else {
+            Self::None
+        }
     }
-    if right > 0 {
-        let (y0, y1) = hband(right);
-        canvas.rect(cx0, y0, w, y1, 255);
+}
+
+fn lines(canvas: &mut Canvas, [left, right, up, down]: [u8; 4], stroke: u32) {
+    // horizontal arms cross the vertical lines and the other way around
+    arms(canvas, true, [left, right], [up, down], stroke);
+    arms(canvas, false, [up, down], [left, right], stroke);
+}
+
+/// Draws the two arms of one axis (`[left, right]` or `[up, down]`), joined
+/// to the lines of the perpendicular arms like kitty does: double lines form
+/// nested corners, and a single line attaches to the nearest line of a
+/// double one.
+fn arms(canvas: &mut Canvas, horizontal: bool, [neg, pos]: [u8; 2], perp_arms: [u8; 2], stroke: u32) {
+    let (len, across_len) = if horizontal { (canvas.w, canvas.h) } else { (canvas.h, canvas.w) };
+    let len_i = len as i32;
+    let mid = len_i / 2;
+    let perp = Crossing::new(perp_arms[0], perp_arms[1], len, stroke);
+    // centre crossing of single arms without perpendicular lines
+    let widest = thickness(neg.max(pos), stroke);
+    let center = (band(len, widest), band(len, widest) + widest as i32);
+
+    let mut draw = |along: (i32, i32), across: (i32, i32)| {
+        if horizontal {
+            canvas.rect(along.0, across.0, along.1, across.1, 255);
+        } else {
+            canvas.rect(across.0, along.0, across.1, along.1, 255);
+        }
+    };
+
+    for (weight, is_pos) in [(neg, false), (pos, true)] {
+        if weight == 0 {
+            continue;
+        }
+        let opposite = if is_pos { neg } else { pos } > 0;
+        if weight != 3 {
+            let t = thickness(weight, stroke);
+            let across = (band(across_len, t), band(across_len, t) + t as i32);
+            let along = match (perp, is_pos) {
+                (Crossing::None, false) => (0, center.1),
+                (Crossing::None, true) => (center.0, len_i),
+                (Crossing::Single(_, end), false) => (0, end),
+                (Crossing::Single(start, _), true) => (start, len_i),
+                // attach to the near line of a double line passing through,
+                // reach the far one at a corner
+                (Crossing::Double { start, t, through }, false) => (0, start + if through { t } else { 3 * t }),
+                (Crossing::Double { start, t, through }, true) => (start + if through { 2 * t } else { 0 }, len_i),
+            };
+            draw(along, across);
+            continue;
+        }
+
+        let t = stroke as i32;
+        let first = band(across_len, 3 * stroke);
+        // the line on the negative (left / up) side, then the other one
+        for (across_start, side_pos) in [(first, false), (first + 2 * t, true)] {
+            let same_side = if side_pos { perp_arms[1] } else { perp_arms[0] } > 0;
+            let other_side = if side_pos { perp_arms[0] } else { perp_arms[1] } > 0;
+            let along = if !is_pos {
+                let end = match perp {
+                    _ if !same_side && opposite => mid,
+                    Crossing::Single(_, end) if same_side || other_side => end,
+                    Crossing::Double { start, t, .. } if same_side => start + t,
+                    Crossing::Double { start, t, .. } if other_side => start + 3 * t,
+                    _ => mid,
+                };
+                (0, end)
+            } else {
+                let start = match perp {
+                    _ if !same_side && opposite => mid,
+                    Crossing::Single(start, _) if same_side || other_side => start,
+                    Crossing::Double { start, t, .. } if same_side => start + 2 * t,
+                    Crossing::Double { start, .. } if other_side => start,
+                    _ => mid,
+                };
+                (start, len_i)
+            };
+            draw(along, (across_start, across_start + t));
+        }
     }
-    if up > 0 {
-        let (x0, x1) = vband(up);
-        canvas.rect(x0, 0, x1, cy1, 255);
+}
+
+/// ┄ ┅ ┆ ┇ ┈ ┉ ┊ ┋ ╌ ╍ ╎ ╏: evenly spaced dashes.
+fn dashed(canvas: &mut Canvas, c: u32, stroke: u32) {
+    let (horizontal, heavy, dashes) = match c {
+        0x2504..=0x250B => {
+            let i = c - 0x2504;
+            (i % 4 < 2, i % 2 == 1, if i < 4 { 3 } else { 4 })
+        }
+        _ => {
+            let i = c - 0x254C;
+            (i < 2, i % 2 == 1, 2)
+        }
+    };
+    let t = thickness(if heavy { 2 } else { 1 }, stroke);
+    let (len, across_len) = if horizontal { (canvas.w, canvas.h) } else { (canvas.h, canvas.w) };
+    let across = (band(across_len, t), band(across_len, t) + t as i32);
+    let segment = len as i32 / dashes;
+    let gap = (segment / 4).max(1);
+    for i in 0..dashes {
+        let start = len as i32 * i / dashes + gap / 2;
+        let end = len as i32 * (i + 1) / dashes - (gap - gap / 2);
+        if horizontal {
+            canvas.rect(start, across.0, end, across.1, 255);
+        } else {
+            canvas.rect(across.0, start, across.1, end, 255);
+        }
     }
-    if down > 0 {
-        let (x0, x1) = vband(down);
-        canvas.rect(x0, cy0, x1, h, 255);
-    }
+}
+
+/// ╱ ╲ ╳: antialiased lines between the cell corners.
+fn diagonal(canvas: &mut Canvas, c: u32, stroke: u32) {
+    let (w, h) = (canvas.w as f32, canvas.h as f32);
+    let t = stroke as f32;
+    let rising = c != 0x2572;
+    let falling = c != 0x2571;
+    canvas.shade(|x, y| {
+        let mut d = f32::MAX;
+        if rising {
+            d = d.min(segment_distance((x, y), (0.0, h), (w, 0.0)));
+        }
+        if falling {
+            d = d.min(segment_distance((x, y), (0.0, 0.0), (w, h)));
+        }
+        t / 2.0 + 0.5 - d
+    });
 }
 
 /// ╭ ╮ ╯ ╰: a quarter circle joining the two arms, continued by straight lines.
@@ -328,6 +456,73 @@ mod tests {
         let full = render('█', w, h, 1).unwrap();
         assert!(full.iter().all(|&a| a == 255));
         assert!(render('a', w, h, 1).is_none());
-        assert!(render('═', w, h, 1).is_none());
+    }
+
+    /// Renders `ch` as ASCII art, `#` for covered pixels.
+    fn art(ch: char, w: u32, h: u32) -> Vec<String> {
+        let mask = render(ch, w, h, 1).unwrap();
+        mask.chunks(w as usize)
+            .map(|row| row.iter().map(|&a| if a > 127 { '#' } else { '.' }).collect())
+            .collect()
+    }
+
+    #[test]
+    fn double_lines_nest_and_join() {
+        // 9x9 cell: double lines at 3..4 and 5..6
+        assert_eq!(
+            art('╔', 9, 9),
+            [
+                ".........",
+                ".........",
+                ".........",
+                "...######",
+                "...#.....",
+                "...#.####",
+                "...#.#...",
+                "...#.#...",
+                "...#.#...",
+            ]
+        );
+        assert_eq!(
+            art('╬', 9, 9),
+            [
+                "...#.#...",
+                "...#.#...",
+                "...#.#...",
+                "####.####",
+                ".........",
+                "####.####",
+                "...#.#...",
+                "...#.#...",
+                "...#.#...",
+            ]
+        );
+        // single vertical hanging from the lower line of a double horizontal
+        assert_eq!(
+            art('╤', 9, 9),
+            [
+                ".........",
+                ".........",
+                ".........",
+                "#########",
+                ".........",
+                "#########",
+                "....#....",
+                "....#....",
+                "....#....",
+            ]
+        );
+        // continuous with ═ on both sides
+        assert!(art('═', 9, 9)[3].chars().all(|c| c == '#'));
+    }
+
+    #[test]
+    fn dashes_and_diagonals() {
+        // even spacing, also across neighbouring cells
+        assert_eq!(art('┄', 12, 9)[4], "###.###.###.");
+        let cross = art('╳', 9, 9);
+        assert_eq!(&cross[0][0..1], "#");
+        assert_eq!(&cross[4][4..5], "#");
+        assert_eq!(&cross[8][8..9], "#");
     }
 }

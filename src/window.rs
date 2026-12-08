@@ -16,7 +16,8 @@ use super::utils;
 use crate::colors::{RaclettuiColor, cell_colors};
 use crate::event::{self, EventReader};
 use crate::input::GridMetrics;
-use crate::wayland::{self, Wayland};
+use crate::event::Event;
+use crate::wayland::{self, SCALE_ONE, Wayland};
 use crate::Error;
 use crate::WindowBuilder;
 
@@ -39,6 +40,11 @@ pub struct WgpuWindow {
     view_format: wgpu::TextureFormat,
     /// Premultiplied color of the padding right / below the grid.
     clear_color: wgpu::Color,
+    /// Keeps the previous frame, so only damaged cells are drawn and the
+    /// result is copied to the swapchain. Only with incremental rendering
+    /// enabled and a surface that can be copied to; otherwise every frame is
+    /// drawn completely.
+    persistent: Option<PersistentTarget>,
     pub(crate) cursor: Position,
     pub(crate) cursor_visible: bool,
 
@@ -101,7 +107,13 @@ impl WindowBuilder {
             .block_on()
             .map_err(Error::WgpuRequestDeviceError)?;
 
-        let wgpu_config = utils::wgpu_get_surface_config(&wgpu_surface, &adapter, wayland.state.width, wayland.state.height)?;
+        let wgpu_config = utils::wgpu_get_surface_config(
+            &wgpu_surface,
+            &adapter,
+            wayland.state.width,
+            wayland.state.height,
+            self.incremental_rendering,
+        )?;
         wgpu_surface.configure(&wgpu_device, &wgpu_config);
         let view_format = wgpu_config.format.remove_srgb_suffix();
 
@@ -123,6 +135,11 @@ impl WindowBuilder {
             a,
         };
 
+        let persistent = wgpu_config
+            .usage
+            .contains(wgpu::TextureUsages::COPY_DST)
+            .then(|| PersistentTarget::new(&wgpu_device, &wgpu_config, view_format));
+
         wayland.state.input.grid = grid_metrics(&grid_renderer);
         let wayland = Rc::new(RefCell::new(wayland));
         // the free `event::poll` / `event::read` functions read this window
@@ -136,6 +153,7 @@ impl WindowBuilder {
             wgpu_config,
             view_format,
             clear_color,
+            persistent,
             cursor: Position::ORIGIN,
             cursor_visible: false,
             wayland,
@@ -153,12 +171,12 @@ impl WgpuWindow {
         EventReader { wayland: self.wayland.clone() }
     }
 
-    /// Window width in pixels.
+    /// Window width in logical pixels.
     pub fn width(&self) -> u32 {
         self.wayland.borrow().state.width
     }
 
-    /// Window height in pixels.
+    /// Window height in logical pixels.
     pub fn height(&self) -> u32 {
         self.wayland.borrow().state.height
     }
@@ -168,10 +186,33 @@ impl WgpuWindow {
     /// Follows the size configured by the compositor, even before the next
     /// draw resizes the grid.
     pub fn grid_size(&self) -> (u32, u32) {
-        render::grid_size(self.width(), self.height(), self.grid_renderer.cell_size())
+        let wayland = self.wayland.borrow();
+        let state = &wayland.state;
+        let (cell_w, cell_h) = self.grid_renderer.cell_size();
+        let renderer_scale = f64::from(self.grid_renderer.scale());
+        if (f64::from(state.scale120) / f64::from(SCALE_ONE) - renderer_scale).abs() < f64::EPSILON {
+            let (width, height) = state.physical_size();
+            render::grid_size(width, height, (cell_w, cell_h))
+        } else {
+            // the scale changed and glyphs are not rasterized at the new
+            // scale yet: assume cells keep their logical size
+            let cells = |len: u32, cell: u32| (f64::from(len) * renderer_scale / f64::from(cell.max(1))) as u32;
+            (cells(state.width, cell_w), cells(state.height, cell_h))
+        }
     }
 
-    /// Size of a cell in pixels.
+    /// Size of the buffer in physical pixels, the window size times the
+    /// output scale.
+    pub fn physical_size(&self) -> (u32, u32) {
+        self.wayland.borrow().state.physical_size()
+    }
+
+    /// Scale factor of the output the window is shown on, e.g. `1.25`.
+    pub fn scale_factor(&self) -> f64 {
+        f64::from(self.wayland.borrow().state.scale120) / f64::from(SCALE_ONE)
+    }
+
+    /// Size of a cell in physical pixels.
     pub fn cell_size(&self) -> (u32, u32) {
         self.grid_renderer.cell_size()
     }
@@ -193,33 +234,64 @@ impl WgpuWindow {
         self.grid_renderer.set_cell(x, y, ch, wide, fg, bg, Modifier::empty())
     }
 
-    /// Applies a size change from the compositor to the surface and the grid.
+    /// Applies a size or scale change from the compositor to the surface,
+    /// the glyphs and the grid.
     pub(crate) fn sync_size(&mut self) {
-        let (width, height) = {
+        let (logical, (width, height), scale120) = {
             let wayland = self.wayland.borrow();
-            (wayland.state.width, wayland.state.height)
+            let state = &wayland.state;
+            ((state.width, state.height), state.physical_size(), state.scale120)
         };
-        if (width, height) == (self.wgpu_config.width, self.wgpu_config.height) {
+        let scale = scale120 as f32 / SCALE_ONE as f32;
+        let rescaled = scale != self.grid_renderer.scale();
+        if !rescaled && (width, height) == (self.wgpu_config.width, self.wgpu_config.height) {
             return;
         }
-        self.wgpu_config.width = width;
-        self.wgpu_config.height = height;
+        if rescaled && let Err(e) = self.grid_renderer.set_scale(scale) {
+            eprintln!("raclettui: unable to scale the font: {e}");
+        }
+        self.wgpu_config.width = width.max(1);
+        self.wgpu_config.height = height.max(1);
         self.wgpu_surface.configure(&self.wgpu_device, &self.wgpu_config);
         self.grid_renderer.resize(width, height);
-        self.wayland.borrow_mut().state.input.grid = grid_metrics(&self.grid_renderer);
+        if self.persistent.is_some() {
+            self.persistent = Some(PersistentTarget::new(&self.wgpu_device, &self.wgpu_config, self.view_format));
+        }
+
+        let mut wayland = self.wayland.borrow_mut();
+        let state = &mut wayland.state;
+        // both take effect with the next commit, together with the new buffer
+        if let Some(viewport) = &state.viewport {
+            viewport.set_destination(logical.0.max(1) as i32, logical.1.max(1) as i32);
+        } else if let Some(surface) = &state.surface {
+            surface.set_buffer_scale((scale120 / SCALE_ONE).max(1) as i32);
+        }
+        let old = state.input.grid;
+        let new = grid_metrics(&self.grid_renderer);
+        state.input.grid = new;
+        // the guess made when the configure event arrived may be off by a cell
+        if (old.cols, old.rows) != (new.cols, new.rows) {
+            state.input.push(Event::Resize(new.cols, new.rows));
+        }
     }
 
     /// Renders the grid if anything changed since the last frame.
     ///
     /// Waits until the compositor is ready for a new frame first, which paces
     /// rendering to the refresh rate of the output. When nothing changed this
-    /// returns immediately without rendering.
+    /// returns immediately without rendering. While the surface is hidden
+    /// and the compositor sends no frame callbacks, this doesn't block
+    /// either: the changes are rendered on the first draw after the surface
+    /// is shown again.
     pub fn render(&mut self) -> Result<(), Error> {
         self.sync_size();
         if !self.grid_renderer.needs_render() {
             return Ok(());
         }
-        self.wayland.borrow_mut().wait_for_frame()?;
+        if !self.wayland.borrow_mut().wait_for_frame()? {
+            // hidden surface: keep the damage, render once it is shown again
+            return Ok(());
+        }
         // the compositor may have resized the surface in the meantime
         self.sync_size();
 
@@ -239,34 +311,27 @@ impl WgpuWindow {
             }
             Err(e) => return Err(Error::WgpuSurfaceError(e)),
         };
-        let view = output.texture.create_view(&wgpu::TextureViewDescriptor {
-            format: Some(self.view_format),
-            ..Default::default()
-        });
-
-        self.grid_renderer.prepare();
+        let full = self.grid_renderer.prepare();
         let mut encoder = self.wgpu_device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("Grid Encoder"),
         });
-        {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("Grid Pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        // the grid covers everything but the padding strips
-                        load: wgpu::LoadOp::Clear(self.clear_color),
-                        store: wgpu::StoreOp::Store,
-                    },
-                    depth_slice: None,
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            self.grid_renderer.draw(&mut pass);
+        match &self.persistent {
+            // draw the damaged cells over the previous frame, then copy it
+            Some(target) => {
+                draw_pass(&mut encoder, &target.view, full, self.clear_color, &mut self.grid_renderer);
+                encoder.copy_texture_to_texture(
+                    target.texture.as_image_copy(),
+                    output.texture.as_image_copy(),
+                    target.texture.size(),
+                );
+            }
+            None => {
+                let view = output.texture.create_view(&wgpu::TextureViewDescriptor {
+                    format: Some(self.view_format),
+                    ..Default::default()
+                });
+                draw_pass(&mut encoder, &view, true, self.clear_color, &mut self.grid_renderer);
+            }
         }
         self.wgpu_queue.submit(std::iter::once(encoder.finish()));
 
@@ -281,12 +346,69 @@ impl WgpuWindow {
     }
 }
 
-/// Cell geometry of the renderer, used to map pointer positions to cells.
+/// Texture keeping the last frame between renders.
+struct PersistentTarget {
+    texture: wgpu::Texture,
+    view: wgpu::TextureView,
+}
+
+impl PersistentTarget {
+    fn new(device: &wgpu::Device, config: &wgpu::SurfaceConfiguration, view_format: wgpu::TextureFormat) -> Self {
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Persistent Frame"),
+            size: wgpu::Extent3d { width: config.width.max(1), height: config.height.max(1), depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            // same format as the surface, so it can be copied to it
+            format: config.format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[view_format],
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor {
+            format: Some(view_format),
+            ..Default::default()
+        });
+        Self { texture, view }
+    }
+}
+
+/// Records the grid pass into `view`, clearing it first when drawing everything.
+fn draw_pass(
+    encoder: &mut wgpu::CommandEncoder,
+    view: &wgpu::TextureView,
+    full: bool,
+    clear_color: wgpu::Color,
+    renderer: &mut GridRenderer,
+) {
+    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some("Grid Pass"),
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view,
+            resolve_target: None,
+            ops: wgpu::Operations {
+                // the grid covers everything but the padding strips
+                load: if full { wgpu::LoadOp::Clear(clear_color) } else { wgpu::LoadOp::Load },
+                store: wgpu::StoreOp::Store,
+            },
+            depth_slice: None,
+        })],
+        depth_stencil_attachment: None,
+        timestamp_writes: None,
+        occlusion_query_set: None,
+        multiview_mask: None,
+    });
+    renderer.draw(&mut pass, full);
+}
+
+/// Cell geometry of the renderer in logical pixels, used to map pointer
+/// positions (which are logical) to cells.
 fn grid_metrics(renderer: &GridRenderer) -> GridMetrics {
     let (cell_width, cell_height) = renderer.cell_size();
+    let scale = f64::from(renderer.scale());
     GridMetrics {
-        cell_width: f64::from(cell_width),
-        cell_height: f64::from(cell_height),
+        cell_width: f64::from(cell_width) / scale,
+        cell_height: f64::from(cell_height) / scale,
         cols: renderer.cols().min(u32::from(u16::MAX)) as u16,
         rows: renderer.rows().min(u32::from(u16::MAX)) as u16,
     }

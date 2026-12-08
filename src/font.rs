@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use swash::scale::{Render, ScaleContext, Source, StrikeWith, image::Content};
+use swash::shape::ShapeContext;
 use swash::zeno::{Angle, Format, Transform};
 use swash::{Attributes, CacheKey, FontRef, Stretch, Synthesis, Weight};
 
@@ -17,7 +18,8 @@ use crate::Error;
 
 type FontData = Arc<dyn AsRef<[u8]> + Send + Sync>;
 
-/// Families tried, in order, for characters missing from the configured font.
+/// Families tried first, in order, for characters missing from the configured
+/// font. If none has the character every other system font is checked.
 const FALLBACK_FAMILIES: &[&str] = &[
     "Symbols Nerd Font Mono",
     "Symbols Nerd Font",
@@ -89,6 +91,9 @@ pub(crate) struct CellMetrics {
     pub underline_y: u32,
     /// Thickness of underlines, strikethroughs and light box drawing lines.
     pub stroke: u32,
+    /// Thickness of light box drawing lines, measured from the font's own
+    /// `─` so procedural lines look like the font's.
+    pub box_stroke: u32,
     pub strike_y: u32,
 }
 
@@ -141,11 +146,15 @@ pub(crate) struct FontSet {
     loaded: HashMap<fontdb::ID, Option<usize>>,
     /// Font index of each [`FontStyle`].
     faces: [usize; 4],
-    /// Fallback candidates, resolved on the first missing character.
+    /// Preferred fallback faces, resolved on the first missing character.
     fallbacks: Option<Vec<fontdb::ID>>,
+    /// Every other system face, best candidates first, resolved when a
+    /// character is missing from the preferred fallbacks.
+    all_faces: Option<Vec<fontdb::ID>>,
     /// Font used for characters missing from the primary faces.
     fallback_for: HashMap<char, Option<usize>>,
     scale: ScaleContext,
+    shape: ShapeContext,
     pub metrics: CellMetrics,
 }
 
@@ -174,8 +183,10 @@ impl FontSet {
             loaded: HashMap::new(),
             faces: [0; 4],
             fallbacks: None,
+            all_faces: None,
             fallback_for: HashMap::new(),
             scale: ScaleContext::new(),
+            shape: ShapeContext::new(),
             metrics: CellMetrics {
                 width: 1,
                 height: 1,
@@ -183,6 +194,7 @@ impl FontSet {
                 font_size: builder.font_size,
                 underline_y: 0,
                 stroke: 1,
+                box_stroke: 1,
                 strike_y: 0,
             },
         };
@@ -201,6 +213,7 @@ impl FontSet {
         }
         set.db = db;
         set.metrics = set.compute_metrics(builder.font_size)?;
+        set.measure_box_stroke();
         Ok(set)
     }
 
@@ -208,6 +221,7 @@ impl FontSet {
     /// adjusted slightly so the advance is a whole number of pixels, a
     /// fractional cell width would leave seams between cells.
     fn compute_metrics(&self, requested_size: f32) -> Result<CellMetrics, Error> {
+        let requested_size = requested_size.max(1.0);
         let font = self.fonts[self.faces[FontStyle::Regular as usize]].as_ref();
         let glyph = font.charmap().map('M');
         let advance = font.glyph_metrics(&[]).scale(requested_size).advance_width(glyph);
@@ -233,8 +247,42 @@ impl FontSet {
             font_size,
             underline_y: underline_y as u32,
             stroke: stroke as u32,
+            box_stroke: stroke as u32,
             strike_y: strike_y as u32,
         })
+    }
+
+    /// Sets [`CellMetrics::box_stroke`] to the thickness of the regular
+    /// face's `─`, keeping the underline thickness if the font has none.
+    fn measure_box_stroke(&mut self) {
+        let font = self.fonts[self.faces[FontStyle::Regular as usize]].as_ref();
+        let glyph = font.charmap().map('─');
+        if glyph == 0 {
+            return;
+        }
+        let mut scaler = self.scale.builder(font).size(self.metrics.font_size).hint(true).build();
+        let Some(image) = Render::new(&[Source::Outline]).format(Format::Alpha).render(&mut scaler, glyph) else {
+            return;
+        };
+        let p = image.placement;
+        if p.width == 0 || p.height == 0 {
+            return;
+        }
+        // total coverage of the middle column: the line thickness, also when
+        // antialiasing spreads it over two partially covered rows
+        let x = (p.width / 2) as usize;
+        let ink: u32 = (0..p.height as usize).map(|y| u32::from(image.data[y * p.width as usize + x])).sum();
+        let thickness = (ink + 127) / 255;
+        if thickness > 0 {
+            self.metrics.box_stroke = thickness.min(self.metrics.height / 4).max(1);
+        }
+    }
+
+    /// Changes the font size, e.g. for a new output scale.
+    pub fn set_font_size(&mut self, size: f32) -> Result<(), Error> {
+        self.metrics = self.compute_metrics(size)?;
+        self.measure_box_stroke();
+        Ok(())
     }
 
     /// Font index and synthesis used to draw `ch` in `style`.
@@ -280,7 +328,53 @@ impl FontSet {
             }
             ids
         });
-        for id in candidates.clone() {
+        let preferred = candidates.clone();
+        for &id in &preferred {
+            if let Some(index) = load(&mut self.db, &mut self.fonts, &mut self.loaded, id)
+                && self.fonts[index].has_char(ch)
+            {
+                return Some(index);
+            }
+        }
+
+        // coverage scan of every other face, like fontconfig's charset
+        // matching: monospace, upright, regular weight faces first
+        let db = &self.db;
+        let all = self.all_faces.get_or_insert_with(|| {
+            let mut faces: Vec<_> = db.faces().filter(|face| !preferred.contains(&face.id)).collect();
+            faces.sort_by_key(|face| {
+                (
+                    !face.monospaced,
+                    face.style != fontdb::Style::Normal,
+                    face.weight.0.abs_diff(fontdb::Weight::NORMAL.0),
+                )
+            });
+            faces.into_iter().map(|face| face.id).collect()
+        });
+        for &id in all.iter() {
+            let covered = match self.loaded.get(&id) {
+                Some(Some(index)) => self.fonts[*index].has_char(ch),
+                Some(None) => false,
+                // check the cmap from a temporary mapping, only keep the face if it matches
+                None => db
+                    .with_face_data(id, |data, index| {
+                        FontRef::from_index(data, index as usize).is_some_and(|font| font.charmap().map(ch) != 0)
+                    })
+                    .unwrap_or(false),
+            };
+            if covered {
+                return load(&mut self.db, &mut self.fonts, &mut self.loaded, id);
+            }
+        }
+        None
+    }
+
+    /// Font for an emoji presentation sequence starting with `ch`: the
+    /// first emoji font of the fallback list that has it.
+    fn emoji_face(&mut self, ch: char) -> Option<usize> {
+        for name in FALLBACK_FAMILIES.iter().filter(|name| name.contains("Emoji")) {
+            let query = fontdb::Query { families: &[fontdb::Family::Name(name)], ..Default::default() };
+            let Some(id) = self.db.query(&query) else { continue };
             if let Some(index) = load(&mut self.db, &mut self.fonts, &mut self.loaded, id)
                 && self.fonts[index].has_char(ch)
             {
@@ -290,17 +384,50 @@ impl FontSet {
         None
     }
 
-    /// Rasterizes `ch` into a bitmap `cells` cells wide.
-    pub fn rasterize(&mut self, ch: char, style: FontStyle, cells: u32) -> Raster {
+    /// Rasterizes the symbol of a cell (one character or a grapheme
+    /// cluster) into a bitmap `cells` cells wide.
+    pub fn rasterize(&mut self, text: &str, style: FontStyle, cells: u32) -> Raster {
         let m = self.metrics;
         let (width, height) = (m.width * cells, m.height);
-        if let Some(data) = crate::boxdraw::render(ch, width, height, m.stroke) {
+        let mut chars = text.chars();
+        let first = chars.next().unwrap_or(' ');
+        let single = chars.next().is_none();
+        if single && let Some(data) = crate::boxdraw::render(first, width, height, m.box_stroke) {
             return Raster { data, color: false };
         }
 
-        let (font_index, synthesis) = self.face_for(ch, style);
+        // ZWJ sequences, flags and U+FE0F ask for the emoji presentation
+        let emoji = !single
+            && (text.contains(['\u{200D}', '\u{FE0F}']) || ('\u{1F1E6}'..='\u{1F1FF}').contains(&first));
+        let (font_index, synthesis) = match emoji.then(|| self.emoji_face(first)).flatten() {
+            Some(font) => (font, Synthesis::default()),
+            None => self.face_for(first, style),
+        };
         let font = self.fonts[font_index].as_ref();
-        let glyph_id = font.charmap().map(ch);
+
+        // glyphs with their pen positions; clusters are shaped so marks,
+        // ligatures and sequences are positioned by the font
+        let glyphs: Vec<(u16, f32, f32)> = if single {
+            vec![(font.charmap().map(first), 0.0, 0.0)]
+        } else {
+            let mut shaper = self
+                .shape
+                .builder(font)
+                .size(m.font_size)
+                .variations(synthesis.variations().iter().copied())
+                .build();
+            shaper.add_str(text);
+            let mut glyphs = Vec::new();
+            let mut pen = 0.0;
+            shaper.shape_with(|cluster| {
+                for glyph in cluster.glyphs {
+                    glyphs.push((glyph.id, pen + glyph.x, glyph.y));
+                    pen += glyph.advance;
+                }
+            });
+            glyphs
+        };
+
         let mut scaler = self
             .scale
             .builder(font)
@@ -320,28 +447,29 @@ impl FontSet {
         if let Some(angle) = synthesis.skew() {
             render.transform(Some(Transform::skew(Angle::from_degrees(angle), Angle::ZERO)));
         }
+        let images: Vec<_> = glyphs
+            .iter()
+            .filter_map(|&(id, x, y)| render.render(&mut scaler, id).map(|image| (image, x, y)))
+            .collect();
 
-        let Some(image) = render.render(&mut scaler, glyph_id) else {
-            return Raster { data: vec![0; (width * height) as usize], color: false };
-        };
-        let p = image.placement;
-        match image.content {
-            Content::Color => {
-                let mut data = vec![0u8; (width * height * 4) as usize];
-                if p.height > height || p.width > width {
+        let color = images.iter().any(|(image, ..)| image.content == Content::Color);
+        let bpp = if color { 4 } else { 1 };
+        let mut data = vec![0u8; (width * height * bpp) as usize];
+        for (image, x, y) in &images {
+            let p = image.placement;
+            let (x, y) = (x.round() as i32 + p.left, m.baseline - y.round() as i32 - p.top);
+            match (color, image.content) {
+                (true, Content::Color) if p.height > height || p.width > width => {
                     // bitmap emoji come in fixed sizes far larger than a cell
                     scale_into(&image.data, p.width, p.height, &mut data, width, height);
-                } else {
-                    blit(&image.data, p.width, p.height, 4, &mut data, width, height, p.left, m.baseline - p.top);
                 }
-                Raster { data, color: true }
-            }
-            Content::Mask | Content::SubpixelMask => {
-                let mut data = vec![0u8; (width * height) as usize];
-                blit(&image.data, p.width, p.height, 1, &mut data, width, height, p.left, m.baseline - p.top);
-                Raster { data, color: false }
+                (true, Content::Color) => blit(&image.data, p.width, p.height, 4, &mut data, width, height, x, y),
+                (false, _) => blit(&image.data, p.width, p.height, 1, &mut data, width, height, x, y),
+                // monochrome parts of a color sequence have no color to draw with
+                (true, _) => {}
             }
         }
+        Raster { data, color }
     }
 }
 
@@ -362,8 +490,9 @@ fn load(
     })
 }
 
-/// Copies a `src_w * src_h` image into `dst` at `(x, y)`, clipping to the
-/// destination.
+/// Draws a `src_w * src_h` image into `dst` at `(x, y)`, clipping to the
+/// destination. Coverage masks (`bpp == 1`) combine with `max`, RGBA images
+/// are composited with straight alpha "over".
 #[allow(clippy::too_many_arguments)]
 fn blit(src: &[u8], src_w: u32, src_h: u32, bpp: usize, dst: &mut [u8], dst_w: u32, dst_h: u32, x: i32, y: i32) {
     for row in 0..src_h as i32 {
@@ -380,8 +509,36 @@ fn blit(src: &[u8], src_w: u32, src_h: u32, bpp: usize, dst: &mut [u8], dst_w: u
         let len = (x1 - x0) as usize;
         let s = (row as usize * src_w as usize + sx) * bpp;
         let d = (dy as usize * dst_w as usize + x0 as usize) * bpp;
-        dst[d..d + len * bpp].copy_from_slice(&src[s..s + len * bpp]);
+        let (src, dst) = (&src[s..s + len * bpp], &mut dst[d..d + len * bpp]);
+        if bpp == 1 {
+            for (d, &s) in dst.iter_mut().zip(src) {
+                *d = (*d).max(s);
+            }
+        } else {
+            for (d, s) in dst.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
+                over(s, d);
+            }
+        }
     }
+}
+
+/// Composites the straight alpha RGBA pixel `src` over `dst`.
+fn over(src: &[u8], dst: &mut [u8]) {
+    let (sa, da) = (u32::from(src[3]), u32::from(dst[3]));
+    if sa == 255 || da == 0 {
+        dst.copy_from_slice(src);
+        return;
+    }
+    // alpha in 0..=255 * 255
+    let out_a = sa * 255 + da * (255 - sa);
+    if out_a == 0 {
+        return;
+    }
+    for c in 0..3 {
+        let value = (u32::from(src[c]) * sa * 255 + u32::from(dst[c]) * da * (255 - sa)) / out_a;
+        dst[c] = value as u8;
+    }
+    dst[3] = (out_a / 255) as u8;
 }
 
 /// Downscales an RGBA image with area averaging to fit `dst_w * dst_h`,
@@ -426,6 +583,22 @@ mod tests {
         let mut dst = [0u8; 9];
         blit(&src, 2, 2, 1, &mut dst, 3, 3, 2, -1);
         assert_eq!(dst, [0, 0, 3, 0, 0, 0, 0, 0, 0]);
+        // masks combine with max
+        blit(&[1, 9], 2, 1, 1, &mut dst, 3, 3, 1, 0);
+        assert_eq!(&dst[..3], [0, 1, 9]);
+    }
+
+    #[test]
+    fn over_composites_straight_alpha() {
+        let mut dst = [0, 0, 255, 255];
+        over(&[255, 0, 0, 255], &mut dst);
+        assert_eq!(dst, [255, 0, 0, 255]);
+        let mut dst = [0, 0, 255, 255];
+        over(&[255, 0, 0, 0], &mut dst);
+        assert_eq!(dst, [0, 0, 255, 255]);
+        let mut dst = [0, 0, 0, 0];
+        over(&[10, 20, 30, 128], &mut dst);
+        assert_eq!(dst, [10, 20, 30, 128]);
     }
 
     #[test]
@@ -435,5 +608,17 @@ mod tests {
         let mut dst = [0u8; 4];
         scale_into(&src, 2, 2, &mut dst, 1, 1);
         assert_eq!(dst, [127, 127, 127, 127]);
+    }
+}
+
+#[cfg(test)]
+mod system_font_tests {
+    #[test]
+    #[ignore = "depends on the installed fonts"]
+    fn print_metrics() {
+        for size in [12.0, 17.0, 18.0, 24.0, 34.0] {
+            let set = super::FontSet::new(&crate::WindowBuilder::new().set_font_size(size)).unwrap();
+            println!("{size}px: {:?}", set.metrics);
+        }
     }
 }
