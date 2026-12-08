@@ -1,68 +1,91 @@
 {
-  inputs = {
-    naersk.url = "github:nix-community/naersk/master";
-    nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
-    utils.url = "github:numtide/flake-utils";
-  };
+  description = "raclettui: Ratatui backend for Wayland layer shell surfaces";
 
-  outputs = { self, nixpkgs, utils, naersk }:
-    utils.lib.eachDefaultSystem (system:
-      let
-        pkgs = import nixpkgs { inherit system; };
-        naersk-lib = pkgs.callPackage naersk { };
-      in
-      {
-        defaultPackage = naersk-lib.buildPackage ./.;
+  inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
 
-        devShell = with pkgs; mkShell {
-          buildInputs = [
-            # rust packages
-            cargo
-            rustc
-            rustfmt
-            pre-commit
-            rust-analyzer
-            rustPackages.clippy
-            wgsl-analyzer
+  outputs =
+    { self, nixpkgs }:
+    let
+      inherit (nixpkgs) lib;
+      # Wayland only
+      systems = [
+        "x86_64-linux"
+        "aarch64-linux"
+      ];
+      forAllSystems = f: lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
 
-            # egl packages
-            libglvnd
+      cargoToml = lib.importTOML ./Cargo.toml;
 
-            # vulkan dependencie
-            vulkan-loader
-            vulkan-validation-layers
-            vulkan-tools
-            mesa
+      # native libraries the crate links against
+      nativeDeps = pkgs: {
+        nativeBuildInputs = [ pkgs.pkg-config ];
+        buildInputs = [
+          pkgs.wayland
+          pkgs.libxkbcommon
+        ];
+      };
+    in
+    {
+      devShells = forAllSystems (pkgs: {
+        default = pkgs.mkShell (
+          nativeDeps pkgs
+          // {
+            packages = with pkgs; [
+              cargo
+              rustc
+              clippy
+              rustfmt
+              rust-analyzer
+              wgsl-analyzer
+              # vulkaninfo, to debug adapter selection
+              vulkan-tools
+            ];
 
-            # wayland packages
-            wayland
+            RUST_SRC_PATH = "${pkgs.rustPlatform.rustLibSrc}";
+            # wgpu loads libvulkan with dlopen, so it is not in the RUNPATH of
+            # binaries built in this shell
+            LD_LIBRARY_PATH = lib.makeLibraryPath [ pkgs.vulkan-loader ];
+          }
+        );
+      });
 
-            #keyboard events
-            libevdev
-            libxkbcommon
-            libxcb
+      # `nix flake check`: clippy and the unit / doc tests. Tests needing a
+      # GPU or a compositor are `#[ignore]`d and don't run in the sandbox.
+      checks = forAllSystems (pkgs: {
+        default = pkgs.rustPlatform.buildRustPackage (
+          nativeDeps pkgs
+          // {
+            pname = cargoToml.package.name;
+            inherit (cargoToml.package) version;
+            src = lib.fileset.toSource {
+              root = ./.;
+              fileset = lib.fileset.unions [
+                ./Cargo.toml
+                ./Cargo.lock
+                ./README.md
+                ./src
+                ./examples
+              ];
+            };
+            cargoLock.lockFile = ./Cargo.lock;
+            nativeBuildInputs = (nativeDeps pkgs).nativeBuildInputs ++ [ pkgs.clippy ];
 
-            # Clang / bindgen
-            llvmPackages.clang
-            llvmPackages.libclang
-          ];
+            buildPhase = ''
+              runHook preBuild
+              cargo clippy --offline --all-targets --all-features -- --deny warnings
+              runHook postBuild
+            '';
+            checkPhase = ''
+              runHook preCheck
+              cargo test --offline --all-features
+              runHook postCheck
+            '';
+            # a library, nothing to install
+            installPhase = "touch $out";
+          }
+        );
+      });
 
-          nativeBuildInputs = [
-            pkg-config
-          ];
-
-          RUST_SRC_PATH = rustPlatform.rustLibSrc;
-          LIBCLANG_PATH = "${llvmPackages.libclang.lib}/lib";
-          # wgpu dlopens these at runtime, so they are not in the binary's RUNPATH
-          LD_LIBRARY_PATH = lib.makeLibraryPath [
-            vulkan-loader
-            libglvnd
-            wayland
-            libxkbcommon
-          ];
-          shellHook = ''
-          '';
-        };
-      }
-    );
+      formatter = forAllSystems (pkgs: pkgs.nixfmt);
+    };
 }

@@ -1,20 +1,40 @@
 [package]
 name = "raclettui"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
-description = "Build terminal-themed wayland layer shell applications with Rust."
+# wgpu 28 requires 1.92
+rust-version = "1.92"
+description = "Ratatui backend for Wayland layer shell surfaces: build bars, launchers and overlays with a GPU renderer and a crossterm style event API."
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/ishrut/raclettui"
 homepage = "https://github.com/ishrut/raclettui"
 documentation = "https://docs.rs/raclettui"
 readme = "README.md"
-keywords = ["layershell", "ratatui", "wayland", "tui", "gui"]
-categories = ["graphics", "rendering", "gui"]
+keywords = ["ratatui", "wayland", "layer-shell", "tui", "wgpu"]
+categories = ["gui", "rendering", "command-line-interface"]
 authors = ["Ishrut"]
+include = [
+    "/src/**/*",
+    "/examples/**/*",
+    "/README.md",
+    "/CHANGELOG.md",
+    "/LICENSE-MIT",
+    "/LICENSE-APACHE",
+]
+
+[package.metadata.docs.rs]
+all-features = true
+# Wayland only
+targets = ["x86_64-unknown-linux-gnu"]
+rustdoc-args = ["--cfg", "docsrs"]
+
+[features]
+# `From` / `TryFrom` conversions from `raclettui::event` into `crossterm::event` types
+crossterm = ["dep:crossterm"]
 
 [dependencies]
 bitflags = "2.11.0"
-bytemuck = "1.25.0"
+bytemuck = { version = "1.25.0", features = ["derive"] }
 crossterm = { version = "0.29.0", optional = true, default-features = false, features = ["events", "bracketed-paste"] }
 fontdb = "0.23.0"
 pollster = "0.4.0"
@@ -26,12 +46,17 @@ unicode-width = "0.2.2"
 wayland-backend = { version = "0.3.12", features = ["client_system", "raw-window-handle"] }
 wayland-client = "0.31.12"
 wayland-protocols-wlr = { version = "0.3.10", features = ["client"] }
-wgpu = { version = "28.0.0", features = ["vulkan"] }
+# Vulkan only: no OpenGL ES (EGL) fallback and no backends for other platforms
+wgpu = { version = "28.0.0", default-features = false, features = ["std", "parking_lot", "vulkan", "wgsl"] }
 xkbcommon = "0.9.0"
-
-[features]
-# `From` / `TryFrom` conversions from `raclettui::event` into `crossterm::event` types
-crossterm = ["dep:crossterm"]
 
 [dev-dependencies]
 ratatui = "0.30.0"
+
+[lints.rust]
+missing_docs = "warn"
+unsafe_op_in_unsafe_fn = "deny"
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(docsrs)"] }
+
+[lints.clippy]
+undocumented_unsafe_blocks = "warn"

@@ -87,7 +87,7 @@
 //! - A Wayland compositor implementing `wlr-layer-shell` (sway, Hyprland,
 //!   river, niri, KDE Plasma, Wayfire, labwc, ...). GNOME does not support it.
 //! - `libwayland-client` and `libxkbcommon`.
-//! - A Vulkan or OpenGL ES capable driver.
+//! - A Vulkan capable driver.
 //!
 //! ## Limitations
 //!
@@ -109,7 +109,7 @@
 //! [Wayland layer shell]: https://wayland.app/protocols/wlr-layer-shell-unstable-v1
 //! [ratatui]: https://ratatui.rs
 
-#![warn(missing_docs)]
+#![cfg_attr(docsrs, feature(doc_cfg))]
 
 pub mod builder;
 pub mod event;

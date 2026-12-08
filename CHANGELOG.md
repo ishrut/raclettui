@@ -1,0 +1,60 @@
+# Changelog
+
+All notable changes to this project are documented in this file. The format
+is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the
+project follows [Semantic Versioning](https://semver.org/).
+
+## [0.5.0] - unreleased
+
+### Changed
+
+- **Breaking:** the event API mirrors `crossterm::event`. The `events`
+  module is renamed to `event` and provides `poll`, `read`, `Event`,
+  `KeyEvent`, `KeyCode`, `KeyModifiers`, `KeyEventKind`, `MouseEvent`,
+  `MouseEventKind` and `MouseButton` with crossterm's names and fields.
+  `WindowEventQueue`, `WindowEvent` and `WgpuWindow::get_event_queue` /
+  `update` are removed; use `event::poll` / `event::read` or
+  `WgpuWindow::event_reader`.
+- **Breaking:** mouse positions are reported as the `column` / `row` of the
+  cell under the pointer instead of pixels, and `Event::Resize` reports the
+  grid size in cells.
+- **Breaking:** `WindowBuilder::init_wgpu` is renamed to `build`. The CPU
+  backend, `WindowBuilder::get_font` and `get_font_system` are removed.
+- **Breaking:** only the Vulkan backend of wgpu is enabled.
+- New renderer replacing glyphon, modelled on kitty, alacritty and ghostty:
+  12 byte cell instances, only changed cells are uploaded, one instanced
+  draw call per frame, a cell slot glyph atlas, and nothing is rendered or
+  committed when no cell changed. Fonts are rasterized with swash.
+- Line height comes from the font metrics instead of 1.1 times the font size.
+- Frames are presented in mailbox mode when available, paced by Wayland
+  frame callbacks.
+- `raclettui::Error` converts into `std::io::Error`.
+- Minimum supported Rust version is 1.92.
+
+### Added
+
+- Client side key repeat, xkb compose / dead keys, focus events, keypad,
+  media and modifier keys, `KeyboardEnhancementFlags` via
+  `WindowBuilder::set_keyboard_enhancement_flags`.
+- Mouse `Drag` events, motion reported once per cell, one scroll event per
+  wheel notch, touchpad scrolling.
+- Optional `crossterm` feature with conversions into crossterm's event types.
+- Underline, strikethrough and dim text, a block cursor, synthetic bold and
+  italic, fallback fonts for missing characters, wide characters and color
+  emoji.
+- Procedurally drawn box drawing characters, block elements, braille and
+  powerline separators.
+- `WgpuWindow::cell_size`.
+
+### Fixed
+
+- `WindowBuilder::set_anchor` combines anchors instead of replacing the
+  previous one.
+- Keyboard and pointer are released when the seat loses them.
+
+## [0.4.0]
+
+Previous release.
+
+[0.5.0]: https://github.com/ishrut/raclettui/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/ishrut/raclettui/releases/tag/v0.4.0

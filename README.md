@@ -114,38 +114,35 @@ The `raclettui::event` module mirrors `crossterm::event`:
 
 `raclettui::Error` converts into `std::io::Error`, so functions returning `std::io::Result` work as with crossterm. The `crossterm` cargo feature adds conversions into the `crossterm::event` types.
 
-## Examples
+## Example
+
+[`examples/launcher.rs`](https://github.com/ishrut/raclettui/blob/main/examples/launcher.rs) is a dmenu style launcher in an overlay surface: type to filter, pick with the keyboard or the mouse, the selection is printed to stdout.
 
 ```sh
-cargo run --example wgpu_ratatui     # minimal app, shows the last clicked cell
-cargo run --example menu             # keyboard / mouse driven launcher menu
-cargo run --example bar              # full-width status bar with an exclusive zone
-cargo run --example wgpu_grid        # draws cells directly, without Ratatui
-MODE=clock cargo run --release --example loop_bench   # CPU usage of a draw + poll loop
+cargo run --example launcher
+ls /usr/bin | cargo run --example launcher
 ```
-
-Set `RACLETTUI_FONT=/path/to/font.ttf` to try the `cpu_ratatui` and `wgpu_ratatui` examples with a specific font.
 
 ## Demo
 
-Converting the [bluetui] app interface into a layer shell window is as simple as switching the backend.
-However, converting the crossterm events to window events is still a work in progress.
+Converting the [bluetui] app interface into a layer shell window is as simple as switching the backend and the event imports.
 
 <a><img src="https://raw.githubusercontent.com/ishrut/raclettui/main/assets/bluetuidemo.png" width="500"></a>
 
 ## Requirements
 
 - A Wayland compositor implementing `wlr-layer-shell`, such as sway, Hyprland, niri, river, KDE Plasma, Wayfire or labwc. GNOME does not support it.
-- `libwayland-client` and `libxkbcommon`.
-- For the wgpu backend, a Vulkan or OpenGL ES capable driver.
+- A Vulkan capable GPU driver.
+- `libwayland-client` and `libxkbcommon` (and `pkg-config` to build).
+- Rust 1.92 or newer.
 
-A Nix development shell with all dependencies is provided: `nix develop`.
+A Nix flake provides a development shell (`nix develop`) and runs clippy and the tests with `nix flake check`.
 
 ## Limitations
 
-- Only the first character of each cell is drawn, grapheme clusters are not supported yet.
-- Underlined and crossed out text are not rendered. Bold and italic are only supported by the wgpu backend, reversed and hidden by both.
-- No cursor is drawn and key repeat is not emulated client side.
+- Only the first character of each cell is drawn: no text shaping, ligatures or combining marks.
+- Double line box drawing characters come from the font instead of being drawn procedurally.
+- Fallback fonts for missing characters come from a fixed list of common families, fontconfig is not consulted.
 - HiDPI / fractional scaling is not handled yet.
 
 ## Documentation
@@ -167,7 +164,7 @@ Thanks to [Ratatui] for providing the core UI components.
 ## Contributing
 
 Pull requests are welcome!
-Please see the todo list: [TODO](./TODO.md)
+Please see the todo list: [TODO](https://github.com/ishrut/raclettui/blob/main/TODO.md)
 
 ## License
 
