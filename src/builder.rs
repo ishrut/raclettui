@@ -1,12 +1,10 @@
 //! Window configuration, see [`WindowBuilder`].
 
 use std::path::PathBuf;
-use std::sync::Arc;
 
 use crate::event::KeyboardEnhancementFlags;
 use crate::layer::{Layer, Anchor};
 use crate::KeyboardInteractivity;
-use crate::Error;
 
 /// Builder for configuring and constructing a Wayland layer-shell window.
 ///
@@ -31,7 +29,7 @@ use crate::Error;
 /// A width or height of `0` lets the compositor decide that dimension. This
 /// is only allowed when the surface is anchored to both opposite edges
 /// (left and right for the width, top and bottom for the height), otherwise
-/// [`Error::InvalidConfiguration`] is returned.
+/// [`Error::InvalidConfiguration`](crate::Error::InvalidConfiguration) is returned.
 ///
 /// # Example
 ///
@@ -259,56 +257,5 @@ impl WindowBuilder {
     pub fn set_keyboard_enhancement_flags(mut self, flags: KeyboardEnhancementFlags) -> Self {
         self.keyboard_enhancement_flags = flags;
         self
-    }
-
-    /// Reads the configured font file, or the system monospace font.
-    fn font_data(&self) -> Result<Vec<u8>, Error> {
-        if let Some(path) = &self.font_path {
-            return std::fs::read(path).map_err(Error::IoError);
-        }
-
-        let mut font_db = fontdb::Database::new();
-        font_db.load_system_fonts();
-        let query = fontdb::Query {
-            families: &[fontdb::Family::Monospace],
-            ..Default::default()
-        };
-        let font_id = font_db.query(&query).ok_or(Error::FontLoadingError)?;
-        font_db
-            .with_face_data(font_id, |data, _face_index| data.to_vec())
-            .ok_or(Error::FontLoadingError)
-    }
-
-    /// Loads the font used by the cpu backend.
-    ///
-    /// Uses [`font_path`](Self::font_path) if set, otherwise the system monospace font.
-    pub fn get_font(&self) -> Result<fontdue::Font, Error> {
-        let data = self.font_data()?;
-        fontdue::Font::from_bytes(data, fontdue::FontSettings::default())
-            .map_err(|_| Error::FontLoadingError)
-    }
-
-    /// Creates the font system used by the wgpu backend.
-    ///
-    /// System fonts are always loaded so missing glyphs can fall back to them.
-    /// If [`font_path`](Self::font_path) is set, that font is loaded too and
-    /// used as the monospace family.
-    pub fn get_font_system(&self) -> Result<glyphon::FontSystem, Error> {
-        let mut font_system = glyphon::FontSystem::new();
-
-        if let Some(path) = &self.font_path {
-            let data = std::fs::read(path).map_err(Error::IoError)?;
-            let db = font_system.db_mut();
-            let ids = db.load_font_source(fontdb::Source::Binary(Arc::new(data)));
-            let family = ids
-                .first()
-                .and_then(|id| db.face(*id))
-                .and_then(|face| face.families.first())
-                .map(|(name, _)| name.clone())
-                .ok_or(Error::FontLoadingError)?;
-            db.set_monospace_family(family);
-        }
-
-        Ok(font_system)
     }
 }

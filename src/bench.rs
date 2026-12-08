@@ -1,0 +1,403 @@
+//! Offscreen renderer benchmark, run with
+//! `cargo test --release --lib bench -- --ignored --nocapture`.
+//!
+//! Renders into an offscreen texture, so no compositor is involved. Each
+//! workload feeds pre-generated ratatui cells to the renderer (the work the
+//! `Backend::draw` + `flush` pair does) and measures per frame:
+//!
+//! - CPU: updating cells, uploading and recording / submitting the frame
+//! - total: CPU plus waiting for the GPU to finish the frame
+//!
+//! Frames the renderer skips because nothing changed count as zero work.
+
+use std::time::{Duration, Instant};
+
+use ratatui_core::buffer::Cell;
+use ratatui_core::style::{Color, Modifier};
+
+use crate::builder::WindowBuilder;
+use crate::render::GridRenderer;
+
+const WARMUP: usize = 20;
+const FRAMES: usize = 300;
+const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Bgra8Unorm;
+
+/// What changes every frame.
+#[derive(Clone, Copy)]
+enum Workload {
+    /// Every cell changes, like fast scrolling output.
+    Full,
+    /// A handful of cells on one row change, like a clock in a bar.
+    Clock,
+    /// Nothing changes, like an idle bar redrawn in a loop.
+    Idle,
+}
+
+impl Workload {
+    fn name(self) -> &'static str {
+        match self {
+            Workload::Full => "full redraw",
+            Workload::Clock => "clock (8 cells)",
+            Workload::Idle => "idle",
+        }
+    }
+}
+
+/// Cells changed in frame `frame`, as `Backend::draw` would receive them.
+fn frame_cells(workload: Workload, frame: usize, cols: u32, rows: u32) -> Vec<(u32, u32, Cell)> {
+    const TEXT: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJ0123456789 .,:;-_=+()[]{}<>/|";
+    let cell = |ch: char, fg: Color, bg: Color, bold: bool| {
+        let mut cell = Cell::default();
+        cell.set_char(ch).set_fg(fg).set_bg(bg);
+        if bold {
+            cell.modifier = Modifier::BOLD;
+        }
+        cell
+    };
+    let mut cells = Vec::new();
+    match workload {
+        Workload::Full => {
+            for y in 0..rows {
+                for x in 0..cols {
+                    let i = (x + y * 7) as usize + frame;
+                    let ch = TEXT[i % TEXT.len()] as char;
+                    let fg = Color::Indexed((i % 256) as u8);
+                    let bg = if (y as usize + frame).is_multiple_of(5) { Color::Rgb(30, 30, 40) } else { Color::Reset };
+                    cells.push((x, y, cell(ch, fg, bg, i.is_multiple_of(7))));
+                }
+            }
+        }
+        Workload::Clock => {
+            let digits = format!("{:08}", frame);
+            for (x, ch) in digits.chars().enumerate() {
+                cells.push((cols.saturating_sub(8) + x as u32, 0, cell(ch, Color::Cyan, Color::Reset, false)));
+            }
+        }
+        Workload::Idle => {}
+    }
+    cells
+}
+
+/// A renderer under test.
+trait Subject {
+    fn grid(&self) -> (u32, u32);
+    fn set(&mut self, x: u32, y: u32, cell: &Cell);
+    /// Renders a frame into `view` if needed, returns whether anything was submitted.
+    fn frame(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, view: &wgpu::TextureView) -> bool;
+}
+
+impl Subject for GridRenderer {
+    fn grid(&self) -> (u32, u32) {
+        (self.cols(), self.rows())
+    }
+
+    fn set(&mut self, x: u32, y: u32, cell: &Cell) {
+        self.set_ratatui_cell(x, y, cell).unwrap();
+    }
+
+    fn frame(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, view: &wgpu::TextureView) -> bool {
+        if !self.needs_render() {
+            return false;
+        }
+        self.prepare();
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        {
+            let mut pass = begin_pass(&mut encoder, view);
+            self.draw(&mut pass);
+        }
+        queue.submit(std::iter::once(encoder.finish()));
+        true
+    }
+}
+
+fn begin_pass<'a>(encoder: &'a mut wgpu::CommandEncoder, view: &'a wgpu::TextureView) -> wgpu::RenderPass<'a> {
+    encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: None,
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view,
+            resolve_target: None,
+            ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+            depth_slice: None,
+        })],
+        depth_stencil_attachment: None,
+        timestamp_writes: None,
+        occlusion_query_set: None,
+        multiview_mask: None,
+    })
+}
+
+fn gpu() -> (wgpu::Device, wgpu::Queue, String) {
+    use pollster::FutureExt as _;
+    let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
+    let adapter = instance
+        .request_adapter(&wgpu::RequestAdapterOptions::default())
+        .block_on()
+        .expect("no gpu adapter");
+    let info = adapter.get_info();
+    let (device, queue) = adapter
+        .request_device(&wgpu::DeviceDescriptor::default())
+        .block_on()
+        .expect("no gpu device");
+    (device, queue, format!("{} ({:?})", info.name, info.backend))
+}
+
+fn target(device: &wgpu::Device, width: u32, height: u32) -> wgpu::TextureView {
+    device
+        .create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        })
+        .create_view(&wgpu::TextureViewDescriptor::default())
+}
+
+/// Resident memory of the process in KiB.
+fn rss_kib() -> u64 {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|status| {
+            let line = status.lines().find(|line| line.starts_with("VmRSS:"))?;
+            line.split_whitespace().nth(1)?.parse().ok()
+        })
+        .unwrap_or(0)
+}
+
+struct Result {
+    cpu: Duration,
+    total: Duration,
+    rendered: usize,
+}
+
+fn run(subject: &mut dyn Subject, device: &wgpu::Device, queue: &wgpu::Queue, view: &wgpu::TextureView, workload: Workload) -> Result {
+    let (cols, rows) = subject.grid();
+    // the first frame always draws everything, as after a ratatui resize
+    for (x, y, cell) in frame_cells(Workload::Full, usize::MAX / 2, cols, rows) {
+        subject.set(x, y, &cell);
+    }
+    let frames: Vec<_> = (0..WARMUP + FRAMES).map(|f| frame_cells(workload, f, cols, rows)).collect();
+    let mut result = Result { cpu: Duration::ZERO, total: Duration::ZERO, rendered: 0 };
+    for (f, cells) in frames.iter().enumerate() {
+        let start = Instant::now();
+        for (x, y, cell) in cells {
+            subject.set(*x, *y, cell);
+        }
+        let rendered = subject.frame(device, queue, view);
+        let cpu = start.elapsed();
+        if rendered {
+            device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        }
+        let total = start.elapsed();
+        if f >= WARMUP {
+            result.cpu += cpu;
+            result.total += total;
+            result.rendered += usize::from(rendered);
+        }
+    }
+    result
+}
+
+fn report(name: &str, subject: &mut dyn Subject, device: &wgpu::Device, queue: &wgpu::Queue, view: &wgpu::TextureView) {
+    let (cols, rows) = subject.grid();
+    println!("  {name}: {cols}x{rows} cells");
+    for workload in [Workload::Full, Workload::Clock, Workload::Idle] {
+        let r = run(subject, device, queue, view, workload);
+        let per = |d: Duration| d.as_secs_f64() * 1e6 / FRAMES as f64;
+        println!(
+            "    {:<16} cpu {:>9.1} us/frame   cpu+gpu {:>9.1} us/frame   rendered {}/{}",
+            workload.name(),
+            per(r.cpu),
+            per(r.total),
+            r.rendered,
+            FRAMES
+        );
+    }
+}
+
+/// Window sizes benchmarked: a 1080p overlay and a full width bar.
+const SIZES: [(&str, u32, u32); 2] = [("1920x1080 panel", 1920, 1080), ("1920x24 bar", 1920, 24)];
+
+#[test]
+#[ignore = "benchmark, run with --ignored --nocapture"]
+fn bench_renderer() {
+    let (device, queue, name) = gpu();
+    println!("\nnew renderer on {name}");
+    for (label, width, height) in SIZES {
+        let rss = rss_kib();
+        let view = target(&device, width, height);
+        let builder = WindowBuilder::new();
+        let mut renderer = GridRenderer::new(&device, &queue, FORMAT, width, height, &builder).unwrap();
+        report(label, &mut renderer, &device, &queue, &view);
+        let (cols, rows) = renderer.grid();
+        let cpu_bytes = cols as usize * rows as usize * (12 + 4);
+        println!(
+            "    memory: gpu buffers+atlas {} KiB, cpu grid {} KiB, process rss +{} KiB",
+            renderer.gpu_memory() / 1024,
+            cpu_bytes / 1024,
+            rss_kib().saturating_sub(rss)
+        );
+        println!("    last frame upload: {:?}", renderer.stats);
+    }
+}
+
+/// Minimal PNG encoder (stored deflate blocks) for snapshots.
+fn write_png(path: &std::path::Path, width: u32, height: u32, rgba: &[u8]) {
+    fn crc32(data: &[u8]) -> u32 {
+        let mut crc = !0u32;
+        for &b in data {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                crc = if crc & 1 != 0 { 0xEDB8_8320 ^ (crc >> 1) } else { crc >> 1 };
+            }
+        }
+        !crc
+    }
+    fn chunk(out: &mut Vec<u8>, kind: &[u8], data: &[u8]) {
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        let start = out.len();
+        out.extend_from_slice(kind);
+        out.extend_from_slice(data);
+        let crc = crc32(&out[start..]);
+        out.extend_from_slice(&crc.to_be_bytes());
+    }
+    let mut raw = Vec::new();
+    for row in rgba.chunks_exact(width as usize * 4) {
+        raw.push(0);
+        raw.extend_from_slice(row);
+    }
+    let mut zlib = vec![0x78, 0x01];
+    for (i, block) in raw.chunks(65535).enumerate() {
+        let last = (i + 1) * 65535 >= raw.len();
+        zlib.push(u8::from(last));
+        zlib.extend_from_slice(&(block.len() as u16).to_le_bytes());
+        zlib.extend_from_slice(&(!(block.len() as u16)).to_le_bytes());
+        zlib.extend_from_slice(block);
+    }
+    let (mut a, mut b) = (1u32, 0u32);
+    for &byte in &raw {
+        a = (a + u32::from(byte)) % 65521;
+        b = (b + a) % 65521;
+    }
+    zlib.extend_from_slice(&(b << 16 | a).to_be_bytes());
+
+    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+    let mut ihdr = Vec::new();
+    ihdr.extend_from_slice(&width.to_be_bytes());
+    ihdr.extend_from_slice(&height.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+    chunk(&mut png, b"IHDR", &ihdr);
+    chunk(&mut png, b"IDAT", &zlib);
+    chunk(&mut png, b"IEND", &[]);
+    std::fs::write(path, png).unwrap();
+}
+
+/// Renders a sample UI offscreen and writes it to `$RACLETTUI_SNAPSHOT`
+/// (default `snapshot.png`), for checking the output by eye.
+#[test]
+#[ignore = "writes a snapshot image, run with --ignored"]
+fn snapshot() {
+    use ratatui::layout::Rect;
+    use ratatui::style::{Style, Stylize};
+    use ratatui::text::{Line, Span};
+    use ratatui::widgets::{Block, BorderType, Paragraph, Widget};
+
+    let font_size: f32 = std::env::var("RACLETTUI_SNAPSHOT_FONT_SIZE").ok().and_then(|s| s.parse().ok()).unwrap_or(17.0);
+    let (width, height) = ((720.0 * font_size / 17.0) as u32, (300.0 * font_size / 17.0) as u32);
+    let (device, queue, _) = gpu();
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: None,
+        size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    let builder = WindowBuilder::new().set_bg_alpha(0.9).set_font_size(font_size);
+    let mut renderer =
+        GridRenderer::new(&device, &queue, wgpu::TextureFormat::Rgba8Unorm, width, height, &builder).unwrap();
+
+    let area = Rect::new(0, 0, renderer.cols() as u16, renderer.rows() as u16);
+    let mut buffer = ratatui::buffer::Buffer::empty(area);
+    let lines = vec![
+        Line::from(vec![
+            "regular ".into(),
+            "bold ".bold(),
+            "italic ".italic(),
+            "bold-italic ".bold().italic(),
+            "underlined ".underlined(),
+            "crossed".crossed_out(),
+        ]),
+        Line::from(vec![
+            "red ".red(),
+            "green ".green(),
+            "on blue ".on_blue(),
+            "reversed ".reversed(),
+            "dim ".dim(),
+            Span::styled("rgb", Style::new().fg(ratatui::style::Color::Rgb(255, 160, 0))),
+        ]),
+        Line::from("─│┌┐└┘├┤┬┴┼ ━┃┏┓┗┛╋ ╭╮╰╯ ═║╔╗╚╝"),
+        Line::from("▁▂▃▄▅▆▇█ ▏▎▍▌▋▊▉ ░▒▓ ▖▗▘▝▚▞"),
+        Line::from("⣿⠿⡇⢸⣀⠉ braille   \u{e0b0}\u{e0b1}\u{e0b2}\u{e0b3} powerline"),
+        Line::from("wide: 日本語テキスト 🦀🚀 ✓ ★ → λ"),
+        Line::from("The quick brown fox jumps over the lazy dog 0123456789"),
+    ];
+    let block = Block::bordered().border_type(BorderType::Rounded).title(" raclettui snapshot ");
+    Paragraph::new(lines).block(block).render(area, &mut buffer);
+    let inner = Rect::new(2, area.height.saturating_sub(4), 24, 3);
+    Block::bordered().title(" plain ").render(inner, &mut buffer);
+    let inner = Rect::new(28, area.height.saturating_sub(4), 24, 3);
+    Block::bordered().border_type(BorderType::Thick).title(" thick ").render(inner, &mut buffer);
+
+    // the cells a ratatui `Terminal` would send to the backend
+    for (x, y, cell) in ratatui::buffer::Buffer::empty(area).diff(&buffer) {
+        renderer.set_ratatui_cell(u32::from(x), u32::from(y), cell).unwrap();
+    }
+    renderer.set_cursor(Some((10, 9)));
+    renderer.prepare();
+
+    let stride = (width * 4).div_ceil(256) * 256;
+    let readback = device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: u64::from(stride * height),
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+    {
+        let mut pass = begin_pass(&mut encoder, &view);
+        renderer.draw(&mut pass);
+    }
+    encoder.copy_texture_to_buffer(
+        texture.as_image_copy(),
+        wgpu::TexelCopyBufferInfo {
+            buffer: &readback,
+            layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(stride), rows_per_image: None },
+        },
+        texture.size(),
+    );
+    queue.submit(std::iter::once(encoder.finish()));
+    readback.slice(..).map_async(wgpu::MapMode::Read, |r| r.unwrap());
+    device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    let data = readback.slice(..).get_mapped_range();
+    let mut rgba = Vec::with_capacity((width * height * 4) as usize);
+    for row in data.chunks_exact(stride as usize) {
+        // composite the premultiplied output over a mid grey "desktop"
+        for px in row[..(width * 4) as usize].chunks_exact(4) {
+            let a = f32::from(px[3]) / 255.0;
+            for &c in &px[..3] {
+                rgba.push((f32::from(c) + 96.0 * (1.0 - a)).min(255.0) as u8);
+            }
+            rgba.push(255);
+        }
+    }
+    let path = std::env::var("RACLETTUI_SNAPSHOT").unwrap_or_else(|_| "snapshot.png".into());
+    write_png(std::path::Path::new(&path), width, height, &rgba);
+    println!("snapshot written to {path}");
+}

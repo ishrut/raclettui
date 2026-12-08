@@ -1,85 +1,39 @@
 # 🚀 TODOs
 
-## Replace glyphon with in-house glyph rendering
+## Renderer (done: glyphon replaced by an in-house renderer)
 
-Target stack: `fontdb` (font discovery) + `swash` (rasterization, hinting,
-color emoji, synthetic bold / italic) + `wgpu`.
+`fontdb` + `swash` + `wgpu`, modelled on kitty / alacritty / ghostty:
 
-### 1. Clean up first
-- [ ] Remove unused dependencies: `ab_glyph`, `tempfile`
-- [ ] Remove stale CPU backend references (`init_cpu`, `CpuWindow`) from `lib.rs`, `events.rs` docs and the `bar` / `menu` examples
-- [ ] Check that `cargo build --examples` and `cargo test --doc` pass before starting
-- [ ] Add `swash = "0.2"` (0.2.6 is already in `Cargo.lock` through glyphon)
+- [x] Fonts: four styled faces via `fontdb`, memory mapped, synthetic bold / italic when a face is missing, lazy fallback fonts for missing characters
+- [x] Cell metrics from the font, font size adjusted so the advance is a whole pixel
+- [x] Glyph atlas with cell sized slots (`R8Unorm` masks, `Rgba8Unorm` color glyphs), ASCII lookup array, grows by doubling, reset + re-resolve when full
+- [x] 12 byte `CellInstance` per cell, position derived from the instance index
+- [x] One instanced draw (triangle strip, 4 vertices per cell), `textureLoad` instead of a sampler, no blending
+- [x] Per row damage spans, merged into few `write_buffer` calls; persistent instance buffer
+- [x] No render / commit at all when nothing changed
+- [x] Underline, strikethrough, dim, block cursor, wide characters and color emoji over two cells
+- [x] Procedural box drawing, rounded corners, block elements, shades, braille, powerline separators
+- [x] Rendering in sRGB space with premultiplied alpha (non-sRGB view of the surface), mailbox present mode paced by frame callbacks
+- [x] glyphon / fontdue removed, `cargo tree` no longer contains cosmic-text / etagere / fontdue
+- [x] Benchmarks: `cargo test --release --lib bench -- --ignored --nocapture` (offscreen), `examples/loop_bench.rs` (real window), snapshot test for checking output by eye
 
-### 2. Font loading
-- [ ] Load the font bytes with `fontdb` and keep them alive yourself (`Arc<[u8]>` + face index). `swash::FontRef` only borrows the data
-- [ ] Write a small `Font` struct holding `data`, `offset` and `key` (`swash::CacheKey`), with a `as_ref() -> FontRef` method, as recommended in the swash docs
-- [ ] Load bold, italic and bold-italic faces with `fontdb::Query` (`Weight::BOLD`, `Style::Italic`). If one is missing, use the regular face and synthesize it (step 7)
-- [ ] Load a few fallback fonts (CJK, symbols, emoji) for characters missing from the main font
-- [ ] Write a `pick_font(ch, style)` helper returning the first face where `font.charmap().map(ch) != 0`
-- [ ] Replace `WindowBuilder::get_font` (fontdue) with the new loader and drop `fontdue` from `Cargo.toml`
-
-### 3. Cell metrics
-- [ ] Compute `cell_width` from the advance of `'M'`: `font.glyph_metrics(&[]).scale(size).advance_width(glyph_id)`, replacing `measure_advance`
-- [ ] Compute `cell_height` and the baseline from `font.metrics(&[]).scale(size)` (`ascent`, `descent`, `leading`)
-- [ ] Round both to whole pixels so cells don't drift or leave seams
-
-### 4. Glyph rasterization and atlas
-- [ ] Create one `swash::scale::ScaleContext` and keep it in the renderer (it caches scalers, don't recreate it per glyph)
-- [ ] Build a scaler per font / size: `context.builder(font).size(size).hint(true).build()`
-- [ ] Render with `Render::new(&[Source::ColorOutline(0), Source::ColorBitmap(StrikeWith::BestFit), Source::Outline])`, so emoji come out in color and everything else as a mask
-- [ ] Handle both `image.content` types: `Content::Mask` (1 byte per pixel coverage) and `Content::Color` (RGBA)
-- [ ] Create an `Rgba8Unorm` atlas texture split into fixed-size slots of `cell_width × cell_height` (masks are stored in the alpha channel, color glyphs as is)
-- [ ] Add a `HashMap<(glyph_id, font_key, Style), SlotIndex>` cache
-- [ ] On a cache miss: render the glyph → place the bitmap in the slot using `image.placement.left` / `top` and the baseline → `queue.write_texture` only that slot
-- [ ] Evict least-recently-used slots when the atlas is full (or grow the texture)
-- [ ] Clear the cache when the font size changes
-
-### 5. Grid data
-- [ ] Replace `ch_buffer: Vec<glyphon::Buffer>` with a plain `Vec<CellData>` (char, style, fg, bg)
-- [ ] Make `set_ch` only store data; no shaping or allocation per cell
-- [ ] Remove the `FontSystem` parameter from `set_ch` and `set_cell`
-
-### 6. Shader and pipeline
-- [ ] Define a per-instance struct: `cell position`, `atlas slot`, `fg`, `bg`, `flags` (derive `bytemuck::Pod`)
-- [ ] Write the WGSL: vertex shader expands a unit quad per instance, fragment shader does `mix(bg, fg, texel.a)` for masks and blends `texel` over `bg` when the color flag is set
-- [ ] Add a bind group for the atlas texture + sampler (nearest filtering) and a uniform with the window size
-- [ ] Replace `render_background` + `render_text` with a single `draw(0..6, 0..cols*rows)`
-- [ ] Keep premultiplied alpha behaviour consistent with the current fix (`bg_alpha` / `fg_alpha`)
-
-### 7. Modifiers
-- [ ] Bold / italic: select the matching face from step 2
-- [ ] Missing bold / italic faces: use `font.attributes().synthesize(requested)` and apply `Render::embolden(strength)` / `.transform(Some(Transform::skew(..)))`
-- [ ] Include the style in the atlas cache key so synthesized glyphs are cached separately
-- [ ] Underline / crossed out: draw as extra lines in the shader or as a flag in the instance data
-- [ ] Wide characters and emoji: let a glyph span two slots / cells
-
-### 8. Remove glyphon
-- [ ] Drop `glyphon` from `Cargo.toml`
-- [ ] Remove `TextRenderPrepareError` / `TextRenderError` from `error.rs`
-- [ ] Remove `From<RaclettuiColor> for glyphon::Color` from `colors.rs`
-- [ ] Remove `get_font_system` from `builder.rs`
-- [ ] Check `cargo tree` no longer pulls in `cosmic-text` / `etagere` / `fontdue`
+### Follow-ups
+- [ ] Procedural double line box drawing (`═║╔╗╚╝` and junctions), dashed lines, diagonals
+- [ ] Least-recently-used eviction instead of resetting the whole atlas when it is full
+- [ ] Use fontconfig for fallback fonts instead of a fixed family list
+- [ ] Optional text contrast / gamma adjustment (thin text on dark backgrounds)
+- [ ] Don't block in `render` while the surface is hidden and no frame callback arrives
+- [ ] Optional persistent offscreen target so the GPU only redraws damaged cells (saves GPU time on large windows, costs one surface sized texture + a copy)
 - [ ] Run all examples and compare against `assets/demo.png`
-
-## Optimisations
-
-### Rendering
-- [ ] Skip rendering when nothing changed: add a `dirty` flag set by `draw`, `set_cell`, `clear` and resize
-- [ ] When not dirty, don't commit or request a frame callback; wait for input or a ~16 ms timeout instead (`prepare_read` + `poll` on the connection fd)
-- [ ] Keep a persistent instance buffer and update it with `queue.write_buffer` instead of `create_buffer_init` every frame
-- [ ] Only upload the instances of changed cells (track dirty ranges)
-- [ ] Skip text sampling for space characters (flag in instance data)
-- [ ] Pre-rasterize printable ASCII into the atlas at startup
 
 ### Events
 - [x] `WindowEventQueue::drain`: use `std::mem::take` instead of `drain(..).collect()`
-- [ ] Coalesce consecutive pointer `Motion` events between frames
+- [x] Coalesce consecutive pointer `Motion` events between frames (reported once per cell)
 
 ### Other
 - [x] Client side key repeat using `wl_keyboard.repeat_info`
 - [ ] HiDPI / fractional scale support (rasterize glyphs at the scaled size)
-- [ ] Draw a cursor at the position set by `Frame::set_cursor_position`
+- [x] Draw a cursor at the position set by `Frame::set_cursor_position`
 - [ ] Grapheme cluster handling for the backend (combining marks; would need `rustybuzz`)
 - [ ] Popup window widget
 - [ ] Vulkan backend libraries in nix
@@ -147,16 +101,16 @@ Positions are in cells (`column`, `row`), never pixels.
 - [x] `WindowBuilder::set_anchor` replaces the anchor (`self.anchors = anchor`) but the docs and examples chain it to combine edges, use `|=`
 - [ ] A configure event while idle doesn't set `needs_redraw`, so a resize waits for an unrelated frame callback
 - [x] `init_cpu` / `init_wgpu` are still used in `lib.rs`, `events.rs` and `builder.rs` docs and the `bar` / `menu` / `wgpu_grid` / `wgpu_ratatui` examples, rename to `build()`
-- [ ] `src/render.rs` doesn't compile yet (`quad_shader`, `surface_config`, `QuadVertex` undefined), `window.rs` still uses `grid_renderer.grid` / `font_system`
+- [x] `src/render.rs` doesn't compile yet (`quad_shader`, `surface_config`, `QuadVertex` undefined), `window.rs` still uses `grid_renderer.grid` / `font_system`
 
 ### Rendering
-- [ ] Instance per cell, compute cell → NDC in the vertex shader from a uniform (window size, cell size) instead of 6 CPU-built vertices per cell
-- [ ] `RaclettuiColor::to_linear` runs `powf` 3× per cell per frame: convert once on `draw()` with a 256-entry LUT, or keep sRGB and convert in the shader
-- [ ] `clear()` reallocates the whole grid: fill the existing `Vec`s, reallocate only on a real size change
-- [ ] Pick `PresentMode::Fifo` explicitly instead of `present_modes.first()`
-- [ ] Remove duplicated state (`fg_alpha`, `bg_alpha`, `cell_width`, `cell_height` in both `GridRenderer` and `TerminalGrid`)
+- [x] Instance per cell, compute cell → NDC in the vertex shader from a uniform (window size, cell size) instead of 6 CPU-built vertices per cell
+- [x] `RaclettuiColor::to_linear` runs `powf` 3× per cell per frame: convert once on `draw()` with a 256-entry LUT, or keep sRGB and convert in the shader
+- [x] `clear()` reallocates the whole grid: fill the existing `Vec`s, reallocate only on a real size change
+- [x] Pick the present mode explicitly (mailbox, fifo fallback) instead of `present_modes.first()`
+- [x] Remove duplicated state (`fg_alpha`, `bg_alpha`, `cell_width`, `cell_height` in both `GridRenderer` and `TerminalGrid`)
 
 ### Cleanup
-- [ ] Remove CPU backend leftovers (wl_shm handling done): `premultiply_alpha`, `get_font` (fontdue), shm mentions in `wayland.rs` docs
-- [ ] Delete `src/old_render.rs` and the empty `examples/new_render.rs` once the new renderer is at parity
+- [ ] Remove CPU backend leftovers: `premultiply_alpha` (`get_font` / fontdue and wl_shm are gone)
+- [x] Delete `src/old_render.rs` and the empty `examples/new_render.rs` once the new renderer is at parity
 - [x] Release keyboard / pointer when `wl_seat` capabilities are removed

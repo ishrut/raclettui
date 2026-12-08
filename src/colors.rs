@@ -44,7 +44,13 @@ impl RaclettuiColor {
         Self(self.0, self.1, self.2, a)
     }
 
-    /// Converts to premultiplied linear RGBA, as used by the wgpu backend.
+    /// Packs the color into a little endian `u32` (`r` in the lowest byte),
+    /// as read by `unpack4x8unorm` in the grid shader.
+    pub(crate) fn pack(self) -> u32 {
+        u32::from_le_bytes([self.0, self.1, self.2, self.3])
+    }
+
+    /// Converts to premultiplied linear RGBA.
     pub fn to_linear(&self) -> [f32; 4] {
         let r = Self::linearise(self.0) as f32;
         let g = Self::linearise(self.1) as f32;
@@ -198,11 +204,6 @@ impl std::convert::From<ratatui_core::style::Color> for RaclettuiColor {
 
 }
 
-impl std::convert::From<RaclettuiColor> for glyphon::Color {
-    fn from(color: RaclettuiColor) -> Self {
-        glyphon::Color::rgba(color.0, color.1, color.2, color.3)
-    }
-}
 
 #[cfg(test)]
 mod tests {

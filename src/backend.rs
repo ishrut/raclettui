@@ -2,44 +2,37 @@ use ratatui_core::backend::{ClearType, WindowSize};
 use ratatui_core::layout::{Position, Size};
 
 use super::window::WgpuWindow;
-use crate::colors::cell_colors;
 use crate::Error;
 
 impl ratatui_core::backend::Backend for WgpuWindow {
 
-    type Error = crate::Error ;
+    type Error = crate::Error;
 
     /// Updates the changed cells of the grid. The grid is rendered on `flush`.
     fn draw<'a, I>(&mut self, content: I) -> Result<(), Self::Error>
         where I: Iterator<Item = (u16, u16, &'a ratatui_core::buffer::Cell)>
     {
-        let grid = &mut self.grid_renderer.grid;
+        self.sync_size();
+        let (cols, rows) = (self.grid_renderer.cols(), self.grid_renderer.rows());
         for (x, y, cell) in content {
-            let (x, y) = (x as u32, y as u32);
+            let (x, y) = (u32::from(x), u32::from(y));
             // cells outside of the grid can show up for one frame after a resize
-            if cell.skip || x >= grid.cols || y >= grid.rows {
+            if cell.skip || x >= cols || y >= rows {
                 continue;
             }
-            // wide characters leave the following cell with an empty symbol
-            let ch = cell.symbol().chars().next().unwrap_or(' ');
-
-            let (fg, bg) = cell_colors(cell);
-            let bg = bg.set_alpha(grid.bg_alpha);
-            let fg = fg.set_alpha(grid.fg_alpha);
-
-            grid.set_bg(y, x, bg)?;
-            grid.set_ch(y, x, ch, fg, cell.modifier, &mut self.grid_renderer.font_system)?;
+            self.grid_renderer.set_ratatui_cell(x, y, cell)?;
         }
         Ok(())
     }
 
-    /// Waits for the compositor to be ready for a new frame, then renders the
-    /// grid. Pending input events are dispatched while waiting.
+    /// Renders the grid if anything changed, waiting for the compositor to
+    /// be ready for a new frame first. Returns immediately otherwise.
     fn flush(&mut self) -> Result<(), Self::Error> {
         self.render()
     }
 
     fn clear(&mut self) -> Result<(), Self::Error> {
+        self.sync_size();
         self.grid_renderer.clear();
         Ok(())
     }
@@ -53,7 +46,7 @@ impl ratatui_core::backend::Backend for WgpuWindow {
 
     fn size(&self) -> Result<Size, Self::Error> {
         let (cols, rows) = self.grid_size();
-        Ok(Size::new(cols as u16, rows as u16))
+        Ok(Size::new(cols.min(u16::MAX.into()) as u16, rows.min(u16::MAX.into()) as u16))
     }
 
     fn window_size(&mut self) -> Result<WindowSize, Self::Error> {
@@ -63,12 +56,17 @@ impl ratatui_core::backend::Backend for WgpuWindow {
         })
     }
 
-    // there is no cursor to show, but ratatui calls these every frame so they must not fail
+    /// Shows a block cursor at the cursor position.
     fn show_cursor(&mut self) -> Result<(), Self::Error> {
+        self.cursor_visible = true;
+        let Position { x, y } = self.cursor;
+        self.grid_renderer.set_cursor(Some((x.into(), y.into())));
         Ok(())
     }
 
     fn hide_cursor(&mut self) -> Result<(), Self::Error> {
+        self.cursor_visible = false;
+        self.grid_renderer.set_cursor(None);
         Ok(())
     }
 
@@ -78,6 +76,9 @@ impl ratatui_core::backend::Backend for WgpuWindow {
 
     fn set_cursor_position<P: Into<Position>>(&mut self, position: P) -> Result<(), Self::Error> {
         self.cursor = position.into();
+        if self.cursor_visible {
+            self.show_cursor()?;
+        }
         Ok(())
     }
 

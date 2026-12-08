@@ -1,436 +1,526 @@
-use glyphon::FontSystem;
-use ratatui_core::style::Modifier;
-use wgpu::util::DeviceExt;
+//! GPU renderer of the cell grid.
+//!
+//! The design follows the renderers of kitty, alacritty and ghostty:
+//!
+//! - The grid is a flat array of 12 byte [`CellInstance`]s (glyph slot,
+//!   foreground, background) mirrored in a persistent GPU buffer. Cell
+//!   positions are not stored, the shader derives them from the instance
+//!   index.
+//! - Writes compare against the current cell and record a damaged column
+//!   span per row. Only damaged spans are uploaded, adjacent spans are
+//!   merged into one copy.
+//! - The whole grid is drawn with one instanced draw call of 4 vertices per
+//!   cell, backgrounds and glyphs in the same pass, without blending.
+//! - Glyphs are rasterized once into cell sized atlas slots (see
+//!   [`crate::atlas`]) and looked up through an array for ASCII.
+//! - When nothing changed no frame is rendered at all, see
+//!   [`GridRenderer::needs_render`].
 
-use crate::colors::RaclettuiColor;
+use bytemuck::{Pod, Zeroable};
+use ratatui_core::buffer::Cell;
+use ratatui_core::style::Modifier;
+
+use crate::atlas::{GlyphAtlas, NO_GLYPH};
 use crate::builder::WindowBuilder;
+use crate::colors::{RaclettuiColor, cell_colors};
+use crate::font::{CellMetrics, FontSet, FontStyle};
 use crate::Error;
 
-/// Line height as a multiple of the font size.
-const CELL_HEIGHT_F: f32 = 1.1;
+/// Packed glyph word flag: draw an underline.
+const UNDERLINE: u32 = 1 << 24;
+/// Packed glyph word flag: draw a strikethrough.
+const STRIKETHROUGH: u32 = 1 << 25;
+/// Bits of the packed glyph word that come from the atlas.
+const GLYPH_BITS: u32 = crate::atlas::SLOT_MASK | crate::atlas::GLYPH_COLOR;
+/// Uniform value of a hidden cursor.
+const NO_CURSOR: u32 = u32::MAX;
+/// Damaged spans closer than this many cells are uploaded as one copy.
+const MERGE_GAP: usize = 64;
 
-/// Cell contents of the wgpu backend: one shaped text buffer and one
-/// background color per cell.
-pub struct TerminalGrid {
-    pub physical_width: f32,
-    pub physical_height: f32,
-    pub cell_width: f32,
-    pub cell_height: f32,
-    pub rows: u32,
-    pub cols: u32,
-    pub ch_buffer: Vec<glyphon::Buffer>,
-    pub bg_buffer: Vec<RaclettuiColor>,
+/// `CellText` flag: the cell shows the right half of a wide character.
+const TEXT_WIDE_RIGHT: u32 = 1 << 23;
+/// `CellText` flag: the character is wide.
+const TEXT_WIDE: u32 = 1 << 24;
 
-    pub fg_alpha: f32,
-    pub bg_alpha: f32,
+/// One cell as uploaded to the GPU.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Pod, Zeroable)]
+pub(crate) struct CellInstance {
+    /// Atlas slot, color flag and line flags.
+    glyph: u32,
+    /// Foreground as little endian sRGB RGBA, straight alpha.
+    fg: u32,
+    /// Background as little endian sRGB RGBA, straight alpha.
+    bg: u32,
 }
-impl TerminalGrid {
-    #[allow(clippy::too_many_arguments)]
-    fn new(
-        physical_width: f32,
-        physical_height: f32,
-        cell_width: f32,
-        cell_height: f32,
-        font_system: &mut FontSystem,
-        font_size: f32,
-        line_height: f32,
-        fg_alpha: f32,
-        bg_alpha: f32,
-    ) -> Self {
-        let cols = (physical_width / cell_width) as u32;
-        let rows = (physical_height / cell_height) as u32;
-
-        Self {
-            physical_width,
-            physical_height,
-            cell_width,
-            cell_height,
-            rows,
-            cols,
-            ch_buffer: vec![
-                glyphon::Buffer::new(font_system, glyphon::Metrics::new(font_size, line_height));
-                (rows*cols) as usize
-            ],
-            bg_buffer: vec![RaclettuiColor::new(); (rows* cols) as usize],
-            fg_alpha,
-            bg_alpha,
-        }
-    }
-
-    /// Sets the character of a cell. [`Modifier::BOLD`] and
-    /// [`Modifier::ITALIC`] select the matching face of the monospace font
-    /// when available, other modifiers are ignored.
-    pub fn set_ch(
-        &mut self,
-        row: u32,
-        col: u32,
-        ch: char,
-        color: RaclettuiColor,
-        modifier: Modifier,
-        font_system: &mut FontSystem,
-    ) -> Result<(), Error>
-    {
-        if row >= self.rows || col >= self.cols {
-            return Err(Error::OutOfBounds)
-        }
-
-        let mut attrs = glyphon::Attrs::new()
-            .color(color.into())
-            .family(glyphon::Family::Monospace);
-        if modifier.contains(Modifier::BOLD) {
-            attrs = attrs.weight(glyphon::Weight::BOLD);
-        }
-        if modifier.contains(Modifier::ITALIC) {
-            attrs = attrs.style(glyphon::Style::Italic);
-        }
-
-        let idx = (row * self.cols + col) as usize;
-        let mut text = [0u8; 4];
-        self.ch_buffer[idx].set_text(
-            font_system,
-            ch.encode_utf8(&mut text),
-            &attrs,
-            glyphon::Shaping::Advanced,
-            None,
-        );
-        self.ch_buffer[idx].shape_until_scroll(font_system, false);
-        Ok(())
-    }
-
-    /// Sets the background color of a cell.
-    pub fn set_bg(
-        &mut self,
-        row: u32,
-        col: u32,
-        color: RaclettuiColor,
-    ) -> Result<(), Error>
-    {
-        if row >= self.rows || col >= self.cols {
-            return Err(Error::OutOfBounds)
-        }
-        let idx = (row * self.cols + col) as usize;
-        self.bg_buffer[idx] = color;
-        Ok(())
-    }
-
-    fn get_text_areas(&self) -> Vec<glyphon::TextArea<'_>> {
-        let mut text_areas = Vec::new();
-
-        for i in 0..self.rows {
-            for j in 0..self.cols {
-                let idx = (i * self.cols + j) as usize;
-                let buffer = &self.ch_buffer[idx];
-
-                let text_area = glyphon::TextArea {
-                    buffer,
-                    left: (j as f32 * self.cell_width),
-                    top: (i as f32 * self.cell_height),
-                    scale: 1.0,
-                    bounds: glyphon::TextBounds {
-                        left: 0,
-                        top: 0,
-                        right: self.physical_width as i32,
-                        bottom: self.physical_height as i32,
-                    },
-                    default_color: glyphon::Color::rgba(255, 255, 255, 255),
-                    custom_glyphs: &[]
-                };
-                text_areas.push(text_area);
-            }
-        }
-        text_areas
-    }
-}
-
 
 #[repr(C)]
-#[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
-struct QuadVertex {
-    position: [f32; 2],
-    color: [f32; 4],
+#[derive(Debug, Clone, Copy, Default, PartialEq, Pod, Zeroable)]
+struct Uniforms {
+    viewport: [f32; 2],
+    cell_size: [f32; 2],
+    cols: u32,
+    cursor: u32,
+    slots_per_row: u32,
+    _pad: u32,
+    /// underline y, strikethrough y, thickness, unused
+    lines: [f32; 4],
 }
 
-/// Renders a [`TerminalGrid`]: cell backgrounds as quads, then the text with glyphon.
-pub struct GridRenderer {
-    pub grid: TerminalGrid,
-    pub font_system: FontSystem,
-    font_size: f32,
-    line_height: f32,
+/// Number of `(columns, rows)` of `cell` sized cells fitting in `width * height` pixels.
+pub(crate) fn grid_size(width: u32, height: u32, cell: (u32, u32)) -> (u32, u32) {
+    (width / cell.0.max(1), height / cell.1.max(1))
+}
+
+/// Statistics of the last [`GridRenderer::prepare`], used by benchmarks.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct FrameStats {
+    pub uploaded_bytes: usize,
+    pub upload_copies: usize,
+}
+
+pub(crate) struct GridRenderer {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    fonts: FontSet,
+    atlas: GlyphAtlas,
+    metrics: CellMetrics,
+
+    cols: u32,
+    rows: u32,
+    cells: Vec<CellInstance>,
+    /// What each cell shows (`char | style << 21 | flags`), kept to
+    /// re-resolve glyphs after an atlas reset.
+    text: Vec<u32>,
+    blank: CellInstance,
+    /// Damaged `[start, end)` column span per row, empty when `start >= end`.
+    damage: Vec<(u32, u32)>,
+    damaged: bool,
+    upload_ranges: Vec<(usize, usize)>,
+    pub stats: FrameStats,
+
+    instance_buffer: wgpu::Buffer,
+    instance_capacity: usize,
+    uniforms: Uniforms,
+    uniform_buffer: wgpu::Buffer,
+    uniforms_dirty: bool,
+    bind_group_layout: wgpu::BindGroupLayout,
+    bind_group: wgpu::BindGroup,
+    bind_generation: u64,
+    pipeline: wgpu::RenderPipeline,
+
     fg_alpha: f32,
     bg_alpha: f32,
-
-    window_width: u32,
-    window_height: u32,
-    cell_width: f32,
-    cell_height: f32,
-    quad_pipeline: wgpu::RenderPipeline,
-
-    swash_cache: glyphon::SwashCache,
-    atlas: glyphon::TextAtlas,
-    viewport: glyphon::Viewport,
-    text_renderer: glyphon::TextRenderer,
-
 }
 
 impl GridRenderer {
+    /// Creates a renderer drawing into `format` targets of `width * height` pixels.
     pub fn new(
-        mut font_system: FontSystem,
-        surface_config: &wgpu::SurfaceConfiguration,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        window_builder: &WindowBuilder,
-
+        format: wgpu::TextureFormat,
+        width: u32,
+        height: u32,
+        builder: &WindowBuilder,
     ) -> Result<Self, Error> {
+        let fonts = FontSet::new(builder)?;
+        let metrics = fonts.metrics;
+        let atlas = GlyphAtlas::new(device, metrics.width, metrics.height);
 
-        // text renderer and grid initialisation.
-        let swapchain_format = surface_config.format;
-        let swash_cache = glyphon::SwashCache::new();
-
-        let cache = glyphon::Cache::new(device);
-        let viewport = glyphon::Viewport::new(device, &cache);
-        let mut atlas = glyphon::TextAtlas::new(device, queue, &cache, swapchain_format);
-        let text_renderer = glyphon::TextRenderer::new(
-                &mut atlas,
-                device,
-                wgpu::MultisampleState::default(),
-                None
-            );
-
-        // A cell is exactly one character advance wide, so glyphs like the
-        // box drawing characters join up with their neighbours. The font size
-        // is adjusted slightly so the advance is a whole number of pixels,
-        // fractional cell widths leave seams between cells.
-        let requested_size = window_builder.font_size;
-        let advance = Self::measure_advance(&mut font_system, requested_size)?;
-        let cell_width = advance.round().max(1.0);
-        let font_size = requested_size * cell_width / advance;
-        let line_height = (CELL_HEIGHT_F * font_size).round().max(1.0);
-        let cell_height = line_height;
-
-        let physical_width = surface_config.width as f32;
-        let physical_height = surface_config.height as f32;
-
-        let grid = TerminalGrid::new(
-            physical_width,
-            physical_height,
-            cell_width,
-            cell_height,
-            &mut font_system,
-            font_size,
-            line_height,
-            window_builder.fg_alpha,
-            window_builder.bg_alpha,
-        );
-
-        // starting to initialise quad pipeline
-        let quad_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("Quad Shader"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/shaders.wgsl").into())
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("Grid Shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/grid.wgsl").into()),
         });
-
-        let quad_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("Quad Pipeline Layout"),
-            bind_group_layouts: &[],
+        let texture_entry = |binding| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        };
+        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("Grid Bind Group Layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                texture_entry(1),
+                texture_entry(2),
+            ],
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("Grid Pipeline Layout"),
+            bind_group_layouts: &[&bind_group_layout],
             immediate_size: 0,
         });
-
-        let quad_vertex_buffer_layout = wgpu::VertexBufferLayout {
-            array_stride: std::mem::size_of::<QuadVertex>() as u64,
-            step_mode: wgpu::VertexStepMode::Vertex,
-            attributes: &[
-                wgpu::VertexAttribute {
-                    format: wgpu::VertexFormat::Float32x2,
-                    offset: 0,
-                    shader_location: 0,
-                },
-                wgpu::VertexAttribute {
-                    format: wgpu::VertexFormat::Float32x4,
-                    offset: size_of::<[f32; 2]>() as u64,
-                    shader_location: 1,
-                }
-            ]
-        };
-
-        let quad_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("Quad Render Pipeline"),
-            layout: Some(&quad_pipeline_layout),
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("Grid Pipeline"),
+            layout: Some(&pipeline_layout),
             vertex: wgpu::VertexState {
-                module: &quad_shader,
-                entry_point: Some("quad_vs_main"),
-                buffers: &[quad_vertex_buffer_layout],
+                module: &shader,
+                entry_point: Some("vs_main"),
+                buffers: &[wgpu::VertexBufferLayout {
+                    array_stride: size_of::<CellInstance>() as u64,
+                    step_mode: wgpu::VertexStepMode::Instance,
+                    attributes: &wgpu::vertex_attr_array![0 => Uint32, 1 => Uint32, 2 => Uint32],
+                }],
                 compilation_options: Default::default(),
             },
             fragment: Some(wgpu::FragmentState {
-                module: &quad_shader,
-                entry_point: Some("quad_fs_main"),
+                module: &shader,
+                entry_point: Some("fs_main"),
                 targets: &[Some(wgpu::ColorTargetState {
-                    format: surface_config.format,
-                    blend: Some(
-                        wgpu::BlendState {
-                            color: wgpu::BlendComponent::OVER,
-                            alpha: wgpu::BlendComponent::OVER,
-                        }
-                    ),
-                    write_mask: wgpu::ColorWrites::all(),
+                    format,
+                    // every pixel of the grid is written exactly once
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
                 })],
                 compilation_options: Default::default(),
             }),
-            primitive: wgpu::PrimitiveState::default(),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleStrip,
+                ..Default::default()
+            },
             depth_stencil: None,
             multisample: wgpu::MultisampleState::default(),
             multiview_mask: None,
             cache: None,
         });
 
+        let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Grid Uniforms"),
+            size: size_of::<Uniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let bind_group = create_bind_group(device, &bind_group_layout, &uniform_buffer, &atlas);
+        let bind_generation = atlas.generation;
+        let instance_buffer = create_instance_buffer(device, 1);
 
-        Ok(Self {
-            font_system,
-            grid,
-            font_size,
-            line_height,
-            fg_alpha: window_builder.fg_alpha,
-            bg_alpha: window_builder.bg_alpha,
-            window_width: surface_config.width,
-            window_height: surface_config.height,
-            cell_width,
-            cell_height,
+        let (fg, bg) = cell_colors(&Cell::default());
+        let blank = CellInstance {
+            glyph: NO_GLYPH,
+            fg: fg.set_alpha(builder.fg_alpha).pack(),
+            bg: bg.set_alpha(builder.bg_alpha).pack(),
+        };
 
-            swash_cache,
-            text_renderer,
-            viewport,
+        let mut renderer = Self {
+            device: device.clone(),
+            queue: queue.clone(),
+            fonts,
             atlas,
-
-            quad_pipeline,
-        })
+            metrics,
+            cols: 0,
+            rows: 0,
+            cells: Vec::new(),
+            text: Vec::new(),
+            blank,
+            damage: Vec::new(),
+            damaged: false,
+            upload_ranges: Vec::new(),
+            stats: FrameStats::default(),
+            instance_buffer,
+            instance_capacity: 1,
+            uniforms: Uniforms {
+                cursor: NO_CURSOR,
+                lines: [
+                    metrics.underline_y as f32,
+                    metrics.strike_y as f32,
+                    metrics.stroke as f32,
+                    0.0,
+                ],
+                ..Default::default()
+            },
+            uniform_buffer,
+            uniforms_dirty: true,
+            bind_group_layout,
+            bind_group,
+            bind_generation,
+            pipeline,
+            fg_alpha: builder.fg_alpha,
+            bg_alpha: builder.bg_alpha,
+        };
+        renderer.resize(width, height);
+        renderer.preload_ascii();
+        Ok(renderer)
     }
 
-    /// Advance width of `M` in the monospace font at `font_size`.
-    fn measure_advance(font_system: &mut FontSystem, font_size: f32) -> Result<f32, Error> {
-        let mut buffer = glyphon::Buffer::new(font_system, glyphon::Metrics::new(font_size, font_size));
-        buffer.set_text(
-            font_system,
-            "M",
-            &glyphon::Attrs::new().family(glyphon::Family::Monospace),
-            glyphon::Shaping::Advanced,
-            None,
-        );
-        buffer
-            .layout_runs()
-            .next()
-            .and_then(|run| run.glyphs.first().map(|glyph| glyph.w))
-            .filter(|advance| *advance > 0.0)
-            .ok_or(Error::CharWidthError)
+    /// Rasterizes printable ASCII of the regular face up front, so the first
+    /// frames don't stall on glyph rendering.
+    fn preload_ascii(&mut self) {
+        for ch in '!'..='~' {
+            let _ = self.atlas.lookup(&mut self.fonts, &self.device, &self.queue, ch, FontStyle::Regular, false);
+        }
     }
 
-    /// Resets every cell to an empty, transparent cell.
-    pub fn clear(&mut self) {
-        self.grid = TerminalGrid::new(
-            self.window_width as f32,
-            self.window_height as f32,
-            self.cell_width,
-            self.cell_height,
-            &mut self.font_system,
-            self.font_size,
-            self.line_height,
-            self.fg_alpha,
-            self.bg_alpha,
-        );
+    pub fn cols(&self) -> u32 {
+        self.cols
     }
 
-    /// Resizes the grid to fit a `width` x `height` pixel surface.
-    /// All cells are cleared.
+    pub fn rows(&self) -> u32 {
+        self.rows
+    }
+
+    /// Cell size in pixels.
+    pub fn cell_size(&self) -> (u32, u32) {
+        (self.metrics.width, self.metrics.height)
+    }
+
+    /// Bytes of GPU memory used by the atlas, instance and uniform buffers.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn gpu_memory(&self) -> u64 {
+        self.atlas.memory() + self.instance_buffer.size() + self.uniform_buffer.size()
+    }
+
+    /// Resizes the grid to fit `width * height` pixels and clears it.
     pub fn resize(&mut self, width: u32, height: u32) {
-        self.window_width = width;
-        self.window_height = height;
-        self.clear();
+        let (cols, rows) = grid_size(width, height, self.cell_size());
+        let len = (cols * rows) as usize;
+        self.cols = cols;
+        self.rows = rows;
+        self.cells.clear();
+        self.cells.resize(len, self.blank);
+        self.text.clear();
+        self.text.resize(len, ' ' as u32);
+        self.damage.clear();
+        self.damage.resize(rows as usize, (0, cols));
+        self.damaged = true;
+
+        if len > self.instance_capacity {
+            // grow geometrically so repeated resizes don't reallocate every time
+            self.instance_capacity = len.max(self.instance_capacity * 3 / 2);
+            self.instance_buffer = create_instance_buffer(&self.device, self.instance_capacity);
+        }
+        self.uniforms.viewport = [width as f32, height as f32];
+        self.uniforms.cell_size = [self.metrics.width as f32, self.metrics.height as f32];
+        self.uniforms.cols = cols.max(1);
+        self.uniforms.cursor = NO_CURSOR;
+        self.uniforms_dirty = true;
     }
 
-    // to be optimised to use instancing
-    pub fn render_background(
-        &self,
-        device: &wgpu::Device,
-        render_pass: &mut wgpu::RenderPass,
-    ) {
-        // multiply by 6 because of triangles stuffs
-        let mut vertices = Vec::with_capacity((self.grid.cols * self.grid.rows * 6) as usize);
-        for row in 0..self.grid.rows {
-            for col in 0..self.grid.cols {
-
-                let idx = (row * self.grid.cols + col) as usize;
-                let bg_color = self.grid.bg_buffer[idx];
-                let x = col as f32 * self.cell_width;
-                let y = row as f32 * self.cell_height;
-
-                let x0 = (x / self.window_width as f32) * 2.0 - 1.0;
-                let y0 = 1.0 - (y / self.window_height as f32) * 2.0;
-                let x1 = ((x + self.cell_width) / self.window_width as f32) * 2.0 - 1.0;
-                let y1 = 1.0 - ((y + self.cell_height) / self.window_height as f32) * 2.0;
-                let color = bg_color.to_linear();
-
-                vertices.extend_from_slice(&[
-                    QuadVertex { position: [x0, y0], color },
-                    QuadVertex { position: [x1, y0], color },
-                    QuadVertex { position: [x0, y1], color },
-                    QuadVertex { position: [x1, y0], color },
-                    QuadVertex { position: [x1, y1], color },
-                    QuadVertex { position: [x0, y1], color },
-                ]);
+    /// Resets every cell to a blank cell.
+    pub fn clear(&mut self) {
+        for row in 0..self.rows {
+            let start = (row * self.cols) as usize;
+            let cells = &mut self.cells[start..start + self.cols as usize];
+            if cells.iter().any(|cell| *cell != self.blank) {
+                cells.fill(self.blank);
+                self.damage[row as usize] = (0, self.cols);
+                self.damaged = true;
             }
         }
-
-        if vertices.is_empty() {
-            return ;
-        }
-
-        let vertex_buffer = device.create_buffer_init(
-            &wgpu::util::BufferInitDescriptor {
-                label: Some("Grid Vertex Buffer"),
-                contents: bytemuck::cast_slice(&vertices),
-                usage: wgpu::BufferUsages::VERTEX,
-
-            },
-        );
-
-        render_pass.set_pipeline(&self.quad_pipeline);
-        render_pass.set_vertex_buffer(0, vertex_buffer.slice(..));
-        render_pass.draw(0..vertices.len() as u32, 0..1);
+        self.text.fill(' ' as u32);
     }
 
-    pub fn render_text(
+    /// Shows the block cursor at `(col, row)`, or hides it.
+    pub fn set_cursor(&mut self, cursor: Option<(u32, u32)>) {
+        let index = match cursor {
+            Some((col, row)) if col < self.cols && row < self.rows => row * self.cols + col,
+            _ => NO_CURSOR,
+        };
+        if self.uniforms.cursor != index {
+            self.uniforms.cursor = index;
+            self.uniforms_dirty = true;
+        }
+    }
+
+    /// Sets a cell from a ratatui cell, applying the window's alpha settings.
+    ///
+    /// A wide character also fills the cell to its right, which ratatui
+    /// leaves empty.
+    pub fn set_ratatui_cell(&mut self, col: u32, row: u32, cell: &Cell) -> Result<(), Error> {
+        let symbol = cell.symbol();
+        let Some(ch) = symbol.chars().next() else {
+            // the trailing half of a wide character, already drawn
+            return Ok(());
+        };
+        let wide = unicode_width::UnicodeWidthStr::width(symbol) > 1;
+        let (fg, bg) = cell_colors(cell);
+        let modifier = cell.modifier;
+        let fg_alpha = if modifier.contains(Modifier::DIM) { self.fg_alpha * 0.5 } else { self.fg_alpha };
+        let fg = fg.set_alpha(fg_alpha);
+        let bg = bg.set_alpha(self.bg_alpha);
+        self.set_cell(col, row, ch, wide, fg, bg, modifier)
+    }
+
+    /// Sets the character, colors and modifiers of a cell. Colors are used as is.
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_cell(
         &mut self,
-        queue: &wgpu::Queue,
-        device: &wgpu::Device,
-        render_pass: &mut wgpu::RenderPass,
-    ) -> Result<(), Error>
-    {
-        // drop glyphs that are no longer used by any cell
-        self.atlas.trim();
+        col: u32,
+        row: u32,
+        ch: char,
+        wide: bool,
+        fg: RaclettuiColor,
+        bg: RaclettuiColor,
+        modifier: Modifier,
+    ) -> Result<(), Error> {
+        if col >= self.cols || row >= self.rows {
+            return Err(Error::OutOfBounds);
+        }
+        let style = FontStyle::new(modifier.contains(Modifier::BOLD), modifier.contains(Modifier::ITALIC));
+        let mut lines = 0;
+        if modifier.contains(Modifier::UNDERLINED) {
+            lines |= UNDERLINE;
+        }
+        if modifier.contains(Modifier::CROSSED_OUT) {
+            lines |= STRIKETHROUGH;
+        }
+        // a wide character at the last column is drawn narrow
+        let wide = wide && col + 1 < self.cols;
+        let glyphs = self.glyphs(ch, style, wide);
+        let (fg, bg) = (fg.pack(), bg.pack());
+        let index = (row * self.cols + col) as usize;
+        let text = ch as u32 | (style as u32) << 21 | if wide { TEXT_WIDE } else { 0 };
 
-        self.viewport.update(
-            queue,
-            glyphon::Resolution {
-                width: self.window_width,
-                height: self.window_height,
-            },
-        );
-
-        let text_areas = self.grid.get_text_areas();
-
-        self.text_renderer
-            .prepare(
-                device,
-                queue,
-                &mut self.font_system,
-                &mut self.atlas,
-                &self.viewport,
-                text_areas,
-                &mut self.swash_cache,
-            )
-            .map_err(Error::TextRenderPrepareError)?;
-        self.text_renderer
-            .render(&self.atlas, &self.viewport, render_pass)
-            .map_err(Error::TextRenderError)?;
+        self.text[index] = text;
+        self.write(index, CellInstance { glyph: glyphs[0] | lines, fg, bg });
+        if wide {
+            self.text[index + 1] = text | TEXT_WIDE_RIGHT;
+            self.write(index + 1, CellInstance { glyph: glyphs[1] | lines, fg, bg });
+        }
         Ok(())
     }
 
+    /// Atlas glyphs of `ch`, resetting the atlas if it is full.
+    fn glyphs(&mut self, ch: char, style: FontStyle, wide: bool) -> [u32; 2] {
+        let lookup = |this: &mut Self| {
+            this.atlas.lookup(&mut this.fonts, &this.device, &this.queue, ch, style, wide)
+        };
+        match lookup(self) {
+            Ok(glyphs) => glyphs,
+            Err(_) => {
+                self.reset_atlas();
+                lookup(self).unwrap_or([NO_GLYPH; 2])
+            }
+        }
+    }
+
+    /// Empties the atlas and re-resolves the glyphs of every cell.
+    fn reset_atlas(&mut self) {
+        self.atlas.reset();
+        for index in 0..self.cells.len() {
+            let text = self.text[index];
+            let ch = char::from_u32(text & 0x1F_FFFF).unwrap_or(' ');
+            let style = FontStyle::ALL[(text >> 21 & 3) as usize];
+            let wide = text & TEXT_WIDE != 0;
+            let glyphs = self
+                .atlas
+                .lookup(&mut self.fonts, &self.device, &self.queue, ch, style, wide)
+                .unwrap_or([NO_GLYPH; 2]);
+            let glyph = if text & TEXT_WIDE_RIGHT != 0 { glyphs[1] } else { glyphs[0] };
+            let cell = &mut self.cells[index];
+            cell.glyph = cell.glyph & !GLYPH_BITS | glyph;
+        }
+        self.damage.fill((0, self.cols));
+        self.damaged = true;
+    }
+
+    #[inline]
+    fn write(&mut self, index: usize, cell: CellInstance) {
+        if self.cells[index] == cell {
+            return;
+        }
+        self.cells[index] = cell;
+        let row = index / self.cols as usize;
+        let col = (index % self.cols as usize) as u32;
+        let span = &mut self.damage[row];
+        *span = (span.0.min(col), span.1.max(col + 1));
+        self.damaged = true;
+    }
+
+    /// Whether anything changed since the last frame.
+    pub fn needs_render(&self) -> bool {
+        self.damaged || self.uniforms_dirty
+    }
+
+    /// Uploads the damaged cells and changed uniforms.
+    pub fn prepare(&mut self) {
+        self.stats = FrameStats::default();
+        if self.damaged {
+            let cols = self.cols as usize;
+            self.upload_ranges.clear();
+            for (row, span) in self.damage.iter_mut().enumerate() {
+                if span.0 >= span.1 {
+                    continue;
+                }
+                let start = row * cols + span.0 as usize;
+                let end = row * cols + span.1 as usize;
+                *span = (u32::MAX, 0);
+                match self.upload_ranges.last_mut() {
+                    Some(last) if start <= last.1 + MERGE_GAP => last.1 = end,
+                    _ => self.upload_ranges.push((start, end)),
+                }
+            }
+            for &(start, end) in &self.upload_ranges {
+                let bytes = bytemuck::cast_slice(&self.cells[start..end]);
+                self.queue.write_buffer(
+                    &self.instance_buffer,
+                    (start * size_of::<CellInstance>()) as u64,
+                    bytes,
+                );
+                self.stats.uploaded_bytes += bytes.len();
+            }
+            self.stats.upload_copies = self.upload_ranges.len();
+            self.damaged = false;
+        }
+        if self.uniforms_dirty {
+            self.uniforms.slots_per_row = self.atlas.slots_per_row();
+            self.queue.write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&self.uniforms));
+            self.stats.uploaded_bytes += size_of::<Uniforms>();
+            self.uniforms_dirty = false;
+        }
+        if self.bind_generation != self.atlas.generation {
+            self.bind_group = create_bind_group(&self.device, &self.bind_group_layout, &self.uniform_buffer, &self.atlas);
+            self.bind_generation = self.atlas.generation;
+        }
+    }
+
+    /// Records the draw call of the whole grid.
+    pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>) {
+        let len = self.cells.len() as u32;
+        if len == 0 {
+            return;
+        }
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, &self.bind_group, &[]);
+        pass.set_vertex_buffer(0, self.instance_buffer.slice(..u64::from(len) * size_of::<CellInstance>() as u64));
+        pass.draw(0..4, 0..len);
+    }
+}
+
+fn create_instance_buffer(device: &wgpu::Device, cells: usize) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("Grid Instances"),
+        size: (cells.max(1) * size_of::<CellInstance>()) as u64,
+        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    })
+}
+
+fn create_bind_group(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    uniforms: &wgpu::Buffer,
+    atlas: &GlyphAtlas,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("Grid Bind Group"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry { binding: 0, resource: uniforms.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(atlas.mask_view()) },
+            wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(atlas.color_view()) },
+        ],
+    })
 }

@@ -44,10 +44,6 @@ pub enum Error {
     OutOfBounds,
     /// The font metrics needed to compute the cell size are unavailable.
     CharWidthError,
-    /// Preparing text for rendering failed.
-    TextRenderPrepareError(glyphon::PrepareError),
-    /// Rendering text failed.
-    TextRenderError(glyphon::RenderError),
 }
 
 impl std::error::Error for Error {
@@ -60,8 +56,6 @@ impl std::error::Error for Error {
             Self::WgpuSurfaceError(e) => Some(e),
             Self::WgpuAdapterError(e) => Some(e),
             Self::WgpuRequestDeviceError(e) => Some(e),
-            Self::TextRenderPrepareError(e) => Some(e),
-            Self::TextRenderError(e) => Some(e),
             _ => None,
         }
     }
@@ -88,8 +82,6 @@ impl std::fmt::Display for Error {
             Self::UnsupportedBackendFeature => write!(f, "unsupported backend feature"),
             Self::OutOfBounds => write!(f, "setting character out of bounds"),
             Self::CharWidthError => write!(f, "unable to get font metrics to measure cell width"),
-            Self::TextRenderPrepareError(e) => write!(f, "{}", e),
-            Self::TextRenderError(e) => write!(f, "{}", e),
         }
     }
 }

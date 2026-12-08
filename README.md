@@ -18,7 +18,7 @@ Build terminal-themed Wayland layer shell applications with Rust. Powered by [Ra
 
 **Raclettui** creates windows using the [wlr layer shell] protocol and implements the [Ratatui] `Backend` trait for them, so terminal style UIs can be drawn into bars, panels, launchers, notifications, overlays and lock screens. Any Ratatui application can be turned into a layer shell window by switching its backend.
 
-Windows are rendered on the GPU with `wgpu`. Input is read with an API modelled on crossterm's (`event::poll`, `event::read`, `Event::Key`, `Event::Mouse`, ...), so porting an app written for Ratatui's crossterm backend is mostly a matter of changing imports.
+Windows are rendered on the GPU with `wgpu`, with a renderer modelled on fast terminals (kitty, alacritty, ghostty): 12 bytes per cell, only changed cells are uploaded, one draw call per frame, a cell-slot glyph atlas, procedurally drawn box and block characters, and no rendering at all when nothing changed. Input is read with an API modelled on crossterm's (`event::poll`, `event::read`, `Event::Key`, `Event::Mouse`, ...), so porting an app written for Ratatui's crossterm backend is mostly a matter of changing imports.
 
 This project is still under active development. Expect bugs and breaking changes, but it works if you would like to try it out. It was developed to cook a UI for my own project, as no UI library in the Rust ecosystem implementing the layer shell protocol was to my liking.
 
@@ -61,7 +61,7 @@ fn main() -> std::io::Result<()> {
     let mut terminal = Terminal::new(window)?;
 
     loop {
-        // blocks until the compositor is ready for the next frame
+        // renders only if something changed
         terminal.draw(|f| {
             let paragraph = Paragraph::new("Hello World")
                 .block(Block::bordered())
@@ -121,6 +121,7 @@ cargo run --example wgpu_ratatui     # minimal app, shows the last clicked cell
 cargo run --example menu             # keyboard / mouse driven launcher menu
 cargo run --example bar              # full-width status bar with an exclusive zone
 cargo run --example wgpu_grid        # draws cells directly, without Ratatui
+MODE=clock cargo run --release --example loop_bench   # CPU usage of a draw + poll loop
 ```
 
 Set `RACLETTUI_FONT=/path/to/font.ttf` to try the `cpu_ratatui` and `wgpu_ratatui` examples with a specific font.

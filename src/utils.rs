@@ -1,45 +1,46 @@
-use pollster::FutureExt as _;
 use crate::Error;
 
-// if window is resized new configuration is needed
+/// Surface configuration for a `width * height` surface.
+///
+/// Rendering happens in the non-sRGB variant of the surface format: colors
+/// stay sRGB encoded and alpha is premultiplied in that space, which is how
+/// Wayland compositors interpret buffers.
 pub fn wgpu_get_surface_config(surface: &wgpu::Surface, adapter: &wgpu::Adapter, width: u32, height: u32) -> Result<wgpu::SurfaceConfiguration, Error> {
-
-    let surface_caps = surface.get_capabilities(adapter);
+    let caps = surface.get_capabilities(adapter);
 
     // an empty capability list means the adapter cannot present to this surface
-    let first_format = *surface_caps.formats.first().ok_or(Error::WgpuWindowError)?;
-    let surface_format = surface_caps
+    let first_format = *caps.formats.first().ok_or(Error::WgpuWindowError)?;
+    let format = caps
         .formats
         .iter()
-        // colors are converted to linear space, so an sRGB format is needed
-        .find(|f| f.is_srgb())
+        .find(|f| matches!(f, wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Rgba8Unorm))
         .copied()
         .unwrap_or(first_format);
+    let view_format = format.remove_srgb_suffix();
+    let view_formats = if view_format == format { vec![] } else { vec![view_format] };
 
     // premultiplied alpha is needed for the window transparency
-    let alpha_mode = if surface_caps
-        .alpha_modes
-        .contains(&wgpu::CompositeAlphaMode::PreMultiplied)
-    {
+    let alpha_mode = if caps.alpha_modes.contains(&wgpu::CompositeAlphaMode::PreMultiplied) {
         wgpu::CompositeAlphaMode::PreMultiplied
     } else {
-        surface_caps.alpha_modes.first().copied().unwrap_or(wgpu::CompositeAlphaMode::Auto)
+        caps.alpha_modes.first().copied().unwrap_or(wgpu::CompositeAlphaMode::Auto)
     };
-    let present_mode = surface_caps
-        .present_modes
-        .first()
-        .copied()
-        .unwrap_or(wgpu::PresentMode::Fifo);
+    // frames are paced with wayland frame callbacks, like alacritty does, so
+    // the swapchain must not block: mailbox when available, fifo otherwise
+    let present_mode = if caps.present_modes.contains(&wgpu::PresentMode::Mailbox) {
+        wgpu::PresentMode::Mailbox
+    } else {
+        wgpu::PresentMode::Fifo
+    };
 
-    let wgpu_config = wgpu::SurfaceConfiguration {
+    Ok(wgpu::SurfaceConfiguration {
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-        format: surface_format,
+        format,
         width,
         height,
         present_mode,
         alpha_mode,
-        view_formats: vec![],
+        view_formats,
         desired_maximum_frame_latency: 2,
-    };
-    Ok(wgpu_config)
+    })
 }

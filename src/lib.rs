@@ -33,7 +33,7 @@
 //!     let mut terminal = Terminal::new(window)?;
 //!
 //!     loop {
-//!         // blocks until the compositor is ready for a new frame
+//!         // renders only if something changed
 //!         terminal.draw(|frame| {
 //!             let block = Block::bordered().title("raclettui");
 //!             frame.render_widget(Paragraph::new("Press q to quit").block(block), frame.area());
@@ -57,9 +57,13 @@
 //!
 //! [`event::poll`] waits for input up to a timeout and [`event::read`] blocks
 //! until an event is available, like their crossterm counterparts. Mouse
-//! positions are reported in cells. Drawing paces the application to the
-//! refresh rate of the output; input received meanwhile is queued. See
-//! [`event`] for the differences from crossterm.
+//! positions are reported in cells. See [`event`] for the differences from
+//! crossterm.
+//!
+//! Drawing only renders when cells changed: a draw that changes nothing
+//! returns immediately without touching the GPU or the compositor, so the
+//! loop is paced by [`event::poll`]. A draw that changes something waits for
+//! the compositor to be ready for a new frame first.
 //!
 //! ## Sizing
 //!
@@ -83,14 +87,19 @@
 //! - A Wayland compositor implementing `wlr-layer-shell` (sway, Hyprland,
 //!   river, niri, KDE Plasma, Wayfire, labwc, ...). GNOME does not support it.
 //! - `libwayland-client` and `libxkbcommon`.
-//! - For the wgpu backend, a Vulkan or OpenGL ES capable driver.
+//! - A Vulkan or OpenGL ES capable driver.
 //!
 //! ## Limitations
 //!
-//! - Only the first character of a cell's grapheme is drawn.
-//! - Underline and crossed out modifiers are ignored, bold and italic are
-//!   only supported by the wgpu backend. Reversed and hidden work in both.
-//! - No cursor is drawn.
+//! - Only the first character of a cell's grapheme is drawn, there is no
+//!   text shaping (ligatures, combining marks).
+//! - Bold and italic use the matching faces of the font, or are synthesized.
+//!   Underline, crossed out, dim, reversed and hidden are supported, blink is not.
+//! - The cursor is drawn as a block.
+//! - Box drawing (except double lines), block elements, braille and
+//!   powerline separators are drawn procedurally so they join seamlessly.
+//! - Missing characters fall back to a fixed list of common symbol, emoji
+//!   and CJK font families, fontconfig is not consulted.
 //! - Fractional / HiDPI scaling is not handled, surfaces render at scale 1.
 //!
 //! ## Error handling
@@ -106,6 +115,11 @@ pub mod builder;
 pub mod event;
 pub mod colors;
 mod input;
+mod font;
+mod boxdraw;
+mod atlas;
+#[cfg(test)]
+mod bench;
 #[cfg(feature = "crossterm")]
 mod crossterm_compat;
 mod wayland;

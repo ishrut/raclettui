@@ -313,6 +313,18 @@ impl Dispatch<ZwlrLayerSurfaceV1, ()> for WaylandState {
                 state.width = if width == 0 { state.requested_width } else { width };
                 state.height = if height == 0 { state.requested_height } else { height };
                 state.configured = true;
+                // like a terminal, report a change of the cell grid right away;
+                // the grid itself is resized on the next draw
+                let grid = &mut state.input.grid;
+                if grid.cell_width > 0.0 && grid.cell_height > 0.0 {
+                    let cols = (f64::from(state.width) / grid.cell_width).floor().min(f64::from(u16::MAX)) as u16;
+                    let rows = (f64::from(state.height) / grid.cell_height).floor().min(f64::from(u16::MAX)) as u16;
+                    if (cols, rows) != (grid.cols, grid.rows) {
+                        grid.cols = cols;
+                        grid.rows = rows;
+                        state.input.push(Event::Resize(cols, rows));
+                    }
+                }
             }
             zwlr_layer_surface_v1::Event::Closed => {
                 state.closed = true;
