@@ -1,7 +1,9 @@
 /// Errors returned by raclettui.
 ///
 /// The same type is used as the [`Backend::Error`](ratatui_core::backend::Backend::Error)
-/// of both [`CpuWindow`](crate::CpuWindow) and [`WgpuWindow`](crate::WgpuWindow).
+/// of [`WgpuWindow`](crate::WgpuWindow). It converts into [`std::io::Error`],
+/// so like with crossterm, `Terminal` calls can be used with `?` in
+/// functions returning `std::io::Result`.
 #[derive(Debug)]
 pub enum Error {
     /// Could not connect to the Wayland compositor (is `WAYLAND_DISPLAY` set?).
@@ -20,7 +22,7 @@ pub enum Error {
     InvalidConfiguration(&'static str),
     /// The compositor closed the layer surface. The window can no longer be drawn to.
     WindowClosed,
-    /// An I/O error, e.g. while writing to the shared memory buffer.
+    /// An I/O error, e.g. while reading the font file.
     IoError(std::io::Error),
     /// Requesting a frame callback failed because the surface is gone.
     WaylandFrameCallbackError,
@@ -95,5 +97,14 @@ impl std::fmt::Display for Error {
 impl From<std::io::Error> for Error {
     fn from(e: std::io::Error) -> Self {
         Self::IoError(e)
+    }
+}
+
+impl From<Error> for std::io::Error {
+    fn from(e: Error) -> Self {
+        match e {
+            Error::IoError(e) => e,
+            e => std::io::Error::other(e),
+        }
     }
 }

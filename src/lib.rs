@@ -9,23 +9,18 @@
 //!
 //! The crate is still under development: expect bugs and breaking changes.
 //!
-//! ## Backends
-//!
-//! Two rendering backends are available, both created from a [`WindowBuilder`]:
-//!
-//! | Backend | Created with | Rendering |
-//! |---------|--------------|-----------|
-//! | [`CpuWindow`] | [`WindowBuilder::init_cpu`] | Software rasterization (`fontdue`) into a shared memory buffer. No GPU needed. |
-//! | [`WgpuWindow`] | [`WindowBuilder::init_wgpu`] | Hardware accelerated with `wgpu` and `glyphon`, supports bold and italic faces. |
-//!
 //! ## Example
 //!
+//! The API follows ratatui with the crossterm backend: draw with a
+//! `Terminal`, read input with [`event::poll`] and [`event::read`].
+//!
 //! ```no_run
+//! use std::time::Duration;
 //! use raclettui::{WindowBuilder, Anchor, Layer, KeyboardInteractivity};
-//! use raclettui::events::{KeyCode, WindowEvent};
+//! use raclettui::event::{self, Event, KeyCode, MouseEventKind};
 //! use ratatui::{Terminal, widgets::{Block, Paragraph}};
 //!
-//! fn main() -> Result<(), raclettui::Error> {
+//! fn main() -> std::io::Result<()> {
 //!     let window = WindowBuilder::new()
 //!         .set_namespace("hello")
 //!         .set_width(400)
@@ -34,10 +29,7 @@
 //!         .set_anchor(Anchor::Top)
 //!         .set_keyboard_interactivity(KeyboardInteractivity::OnDemand)
 //!         .set_bg_alpha(0.8)
-//!         .init_cpu()?; // or .init_wgpu()? for gpu rendering
-//!
-//!     // grab the event queue before the terminal takes ownership of the window
-//!     let events = window.get_event_queue();
+//!         .build()?;
 //!     let mut terminal = Terminal::new(window)?;
 //!
 //!     loop {
@@ -47,10 +39,13 @@
 //!             frame.render_widget(Paragraph::new("Press q to quit").block(block), frame.area());
 //!         })?;
 //!
-//!         for event in events.drain() {
-//!             match event {
-//!                 WindowEvent::Keyboard(key) if key.is_press() && key.code == KeyCode::Char('q') => return Ok(()),
-//!                 WindowEvent::Closed => return Ok(()),
+//!         if event::poll(Duration::from_millis(100))? {
+//!             match event::read()? {
+//!                 Event::Key(key) if key.code == KeyCode::Char('q') => return Ok(()),
+//!                 Event::Mouse(mouse) if mouse.kind == MouseEventKind::ScrollDown => {
+//!                     println!("scrolled at column {}, row {}", mouse.column, mouse.row);
+//!                 }
+//!                 Event::Closed => return Ok(()),
 //!                 _ => {}
 //!             }
 //!         }
@@ -60,18 +55,20 @@
 //!
 //! ## Event loop
 //!
-//! Wayland input is only read while the window waits for the compositor,
-//! which happens inside every `Terminal::draw` call. Drawing in a loop
-//! therefore renders at the refresh rate of the output and keeps the
-//! [`WindowEventQueue`](events::WindowEventQueue) filled. See [`events`].
+//! [`event::poll`] waits for input up to a timeout and [`event::read`] blocks
+//! until an event is available, like their crossterm counterparts. Mouse
+//! positions are reported in cells. Drawing paces the application to the
+//! refresh rate of the output; input received meanwhile is queued. See
+//! [`event`] for the differences from crossterm.
 //!
 //! ## Sizing
 //!
 //! The ratatui grid is as large as the number of cells of the configured
 //! font that fit in the surface. A width or height of `0` lets the compositor
 //! size the surface, which requires anchoring to both opposite edges. When the
-//! compositor resizes the surface, a [`WindowEvent::Resize`](events::WindowEvent::Resize)
-//! is emitted and ratatui redraws the whole grid on the next frame.
+//! compositor resizes the surface so the number of cells changes, an
+//! [`Event::Resize`](event::Event::Resize) is emitted and ratatui redraws the
+//! whole grid on the next frame.
 //!
 //! ## Layer shell
 //!
@@ -93,7 +90,7 @@
 //! - Only the first character of a cell's grapheme is drawn.
 //! - Underline and crossed out modifiers are ignored, bold and italic are
 //!   only supported by the wgpu backend. Reversed and hidden work in both.
-//! - No cursor is drawn and key repeat is not emulated.
+//! - No cursor is drawn.
 //! - Fractional / HiDPI scaling is not handled, surfaces render at scale 1.
 //!
 //! ## Error handling
@@ -106,8 +103,11 @@
 #![warn(missing_docs)]
 
 pub mod builder;
-pub mod events;
+pub mod event;
 pub mod colors;
+mod input;
+#[cfg(feature = "crossterm")]
+mod crossterm_compat;
 mod wayland;
 mod error;
 mod window;

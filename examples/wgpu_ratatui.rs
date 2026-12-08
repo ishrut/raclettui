@@ -2,11 +2,13 @@
 //!
 //! Run with: `cargo run --example wgpu_ratatui`
 //! Set `RACLETTUI_FONT=/path/to/font.ttf` to use a specific font.
-//! Press `q` or `Esc` to quit.
+//! Press `q` or `Esc` to quit, click anywhere to see the clicked cell.
+
+use std::time::Duration;
 
 use raclettui::{
     WindowBuilder,
-    events::{KeyCode, WindowEvent},
+    event::{self, Event, KeyCode, KeyEventKind, MouseEventKind},
     layer::{Anchor, KeyboardInteractivity, Layer},
 };
 use ratatui::{
@@ -16,7 +18,7 @@ use ratatui::{
     widgets::{Block, Paragraph},
 };
 
-fn main() -> Result<(), raclettui::Error> {
+fn main() -> std::io::Result<()> {
     let mut builder = WindowBuilder::new()
         .set_namespace("wgpu-example")
         .set_width(500)
@@ -30,14 +32,18 @@ fn main() -> Result<(), raclettui::Error> {
         builder = builder.set_font_path(font);
     }
 
-    let window = builder.init_wgpu()?;
-    let events = window.get_event_queue();
+    let window = builder.build()?;
     let mut terminal = Terminal::new(window)?;
 
     let mut presses = 0;
+    let mut last_click = None;
     loop {
         terminal.draw(|f| {
-            let text = format!("Hello World!\n\nkeys pressed: {presses}\n\npress q to quit");
+            let click = match last_click {
+                Some((column, row)) => format!("column {column}, row {row}"),
+                None => "-".to_string(),
+            };
+            let text = format!("Hello World!\n\nkeys pressed: {presses}\nlast click: {click}\n\npress q to quit");
             let paragraph = Paragraph::new(text)
                 .alignment(Alignment::Center)
                 .block(Block::bordered().title(" raclettui · wgpu "))
@@ -45,13 +51,16 @@ fn main() -> Result<(), raclettui::Error> {
             f.render_widget(paragraph, f.area());
         })?;
 
-        for event in events.drain() {
-            match event {
-                WindowEvent::Keyboard(key) if key.is_press() => match key.code {
+        if event::poll(Duration::from_millis(250))? {
+            match event::read()? {
+                Event::Key(key) if key.kind == KeyEventKind::Press => match key.code {
                     KeyCode::Char('q') | KeyCode::Esc => return Ok(()),
                     _ => presses += 1,
                 },
-                WindowEvent::Closed => return Ok(()),
+                Event::Mouse(mouse) if matches!(mouse.kind, MouseEventKind::Down(_)) => {
+                    last_click = Some((mouse.column, mouse.row));
+                }
+                Event::Closed => return Ok(()),
                 _ => {}
             }
         }

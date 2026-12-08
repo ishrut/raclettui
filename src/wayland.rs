@@ -1,35 +1,39 @@
-//! Wayland connection and layer-shell surface handling shared by both
-//! rendering backends.
+//! Wayland connection and layer-shell surface handling.
 //!
-//! The CPU backend additionally uses the bound `wl_shm` global to allocate
-//! its shared-memory buffers; everything else (surface creation, configure
-//! handling, frame callbacks and input) is identical for both backends.
+//! Keyboard and pointer input is handled in [`crate::input`].
 
+use std::io;
+use std::time::{Duration, Instant};
+
+use wayland_backend::client::WaylandError;
 use wayland_client::{
-    Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum, delegate_noop,
-    protocol::{
-        wl_buffer, wl_callback, wl_compositor, wl_keyboard, wl_pointer, wl_registry, wl_seat,
-        wl_shm, wl_shm_pool, wl_surface,
-    },
+    Connection, Dispatch, EventQueue, Proxy, QueueHandle, delegate_noop,
+    protocol::{wl_callback, wl_compositor, wl_registry, wl_seat, wl_surface},
 };
 use wayland_protocols_wlr::layer_shell::v1::client::{
     zwlr_layer_shell_v1::ZwlrLayerShellV1,
     zwlr_layer_surface_v1::{self, ZwlrLayerSurfaceV1},
 };
-use xkbcommon::xkb;
 
-use crate::{
-    builder::WindowBuilder,
-    events::{AxisCode, WindowEvent, WindowEventQueue},
-    Error,
-};
+use crate::{builder::WindowBuilder, event::Event, input::Input, Error};
 
-/// Wayland objects and window state shared by the CPU and wgpu backends.
+/// Highest `wl_seat` version used. Version 10 lets the compositor send key
+/// repeats itself, keys are always repeated on the client side instead.
+const SEAT_VERSION: u32 = 9;
+
+/// The Wayland connection, its event queue and the state events are
+/// dispatched to. Shared by the window and its [`EventReader`](crate::event::EventReader)s.
+pub(crate) struct Wayland {
+    pub state: WaylandState,
+    pub queue: EventQueue<WaylandState>,
+    pub conn: Connection,
+}
+
+/// Wayland objects and window state.
 pub(crate) struct WaylandState {
     // globals
     compositor: Option<wl_compositor::WlCompositor>,
     layer_shell: Option<ZwlrLayerShellV1>,
-    pub shm: Option<wl_shm::WlShm>,
     seat: Option<wl_seat::WlSeat>,
 
     // surface
@@ -50,11 +54,8 @@ pub(crate) struct WaylandState {
     pub width: u32,
     pub height: u32,
 
-    // input
-    keyboard: Option<wl_keyboard::WlKeyboard>,
-    pointer: Option<wl_pointer::WlPointer>,
-    keymap_state: Option<xkb::State>,
-    pub events: WindowEventQueue,
+    /// Keyboard / pointer state and the queue of translated events.
+    pub input: Input,
 }
 
 impl WaylandState {
@@ -62,7 +63,6 @@ impl WaylandState {
         Self {
             compositor: None,
             layer_shell: None,
-            shm: None,
             seat: None,
             surface: None,
             layer_surface: None,
@@ -73,10 +73,7 @@ impl WaylandState {
             requested_height: builder.height,
             width: builder.width,
             height: builder.height,
-            keyboard: None,
-            pointer: None,
-            keymap_state: None,
-            events: WindowEventQueue::new(),
+            input: Input::new(builder.keyboard_enhancement_flags),
         }
     }
 
@@ -91,9 +88,7 @@ impl WaylandState {
 
 /// Connects to the Wayland compositor, creates the layer surface described by
 /// `builder` and waits for its first configure event.
-pub(crate) fn connect(
-    builder: &WindowBuilder,
-) -> Result<(Connection, EventQueue<WaylandState>, WaylandState), Error> {
+pub(crate) fn connect(builder: &WindowBuilder) -> Result<Wayland, Error> {
     validate(builder)?;
 
     let conn = Connection::connect_to_env().map_err(Error::WaylandConnectError)?;
@@ -142,7 +137,7 @@ pub(crate) fn connect(
             .map_err(Error::WaylandDispatchError)?;
     }
 
-    Ok((conn, event_queue, state))
+    Ok(Wayland { state, queue: event_queue, conn })
 }
 
 /// Rejects configurations the compositor would answer with a protocol error.
@@ -190,27 +185,77 @@ fn configure_layer_surface(layer_surface: &ZwlrLayerSurfaceV1, builder: &WindowB
     }
 }
 
-/// Dispatches already queued events, then blocks until the compositor is
-/// ready for a new frame.
-///
-/// Returns [`Error::WindowClosed`] if the compositor closed the surface.
-pub(crate) fn wait_for_frame(
-    event_queue: &mut EventQueue<WaylandState>,
-    state: &mut WaylandState,
-) -> Result<(), Error> {
-    event_queue
-        .dispatch_pending(state)
-        .map_err(Error::WaylandDispatchError)?;
-    while !state.needs_redraw && !state.closed {
-        event_queue
-            .blocking_dispatch(state)
-            .map_err(Error::WaylandDispatchError)?;
+impl Wayland {
+    /// Dispatches already queued events, then blocks until the compositor is
+    /// ready for a new frame.
+    ///
+    /// Returns [`Error::WindowClosed`] if the compositor closed the surface.
+    pub fn wait_for_frame(&mut self) -> Result<(), Error> {
+        let state = &mut self.state;
+        self.queue.dispatch_pending(state).map_err(Error::WaylandDispatchError)?;
+        while !state.needs_redraw && !state.closed {
+            self.queue.blocking_dispatch(state).map_err(Error::WaylandDispatchError)?;
+        }
+        if state.closed {
+            return Err(Error::WindowClosed);
+        }
+        state.needs_redraw = false;
+        Ok(())
     }
-    if state.closed {
-        return Err(Error::WindowClosed);
+
+    /// Dispatches Wayland events until an [`Event`] is queued or `timeout`
+    /// elapsed (`None` waits forever). Returns whether an event is queued.
+    pub fn poll_events(&mut self, timeout: Option<Duration>) -> io::Result<bool> {
+        // a timeout too large for `Instant` waits forever
+        let deadline = timeout.and_then(|timeout| Instant::now().checked_add(timeout));
+        loop {
+            self.queue.dispatch_pending(&mut self.state).map_err(io::Error::other)?;
+            let now = Instant::now();
+            self.state.input.fire_repeats(now);
+            if !self.state.input.events.is_empty() {
+                return Ok(true);
+            }
+            if deadline.is_some_and(|deadline| now >= deadline) {
+                return Ok(false);
+            }
+            match self.queue.flush() {
+                Err(WaylandError::Io(e)) if e.kind() != io::ErrorKind::WouldBlock => return Err(e),
+                Err(WaylandError::Protocol(e)) => return Err(io::Error::other(e)),
+                _ => {}
+            }
+            // `None` means events are already queued and must be dispatched first
+            let Some(guard) = self.queue.prepare_read() else {
+                continue;
+            };
+
+            let wake = match (deadline, self.state.input.next_repeat()) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+            let timespec = wake
+                .map(|wake| rustix::event::Timespec::try_from(wake.saturating_duration_since(now)))
+                .transpose()
+                .map_err(io::Error::other)?;
+            let readable = {
+                let fd = guard.connection_fd();
+                let mut fds = [rustix::event::PollFd::new(&fd, rustix::event::PollFlags::IN)];
+                match rustix::event::poll(&mut fds, timespec.as_ref()) {
+                    Ok(ready) => ready > 0,
+                    Err(rustix::io::Errno::INTR) => false,
+                    Err(e) => return Err(e.into()),
+                }
+            };
+            // dropping the guard without reading cancels the read
+            if readable {
+                match guard.read() {
+                    Ok(_) => {}
+                    Err(WaylandError::Io(e)) if e.kind() == io::ErrorKind::WouldBlock => {}
+                    Err(WaylandError::Io(e)) => return Err(e),
+                    Err(WaylandError::Protocol(e)) => return Err(io::Error::other(e)),
+                }
+            }
+        }
     }
-    state.needs_redraw = false;
-    Ok(())
 }
 
 /// Binds a global, clamping the version to the one this crate was built with.
@@ -242,9 +287,10 @@ impl Dispatch<wl_registry::WlRegistry, ()> for WaylandState {
             match interface.as_str() {
                 "wl_compositor" => state.compositor = Some(bind(registry, name, version, qh, ())),
                 "zwlr_layer_shell_v1" => state.layer_shell = Some(bind(registry, name, version, qh, ())),
-                "wl_shm" => state.shm = Some(bind(registry, name, version, qh, ())),
                 // only the first seat is used
-                "wl_seat" if state.seat.is_none() => state.seat = Some(bind(registry, name, version, qh, ())),
+                "wl_seat" if state.seat.is_none() => {
+                    state.seat = Some(bind(registry, name, version.min(SEAT_VERSION), qh, ()));
+                }
                 _ => {}
             }
         }
@@ -270,7 +316,7 @@ impl Dispatch<ZwlrLayerSurfaceV1, ()> for WaylandState {
             }
             zwlr_layer_surface_v1::Event::Closed => {
                 state.closed = true;
-                state.events.push(WindowEvent::Closed);
+                state.input.push(Event::Closed);
             }
             _ => {}
         }
@@ -292,118 +338,7 @@ impl Dispatch<wl_callback::WlCallback, ()> for WaylandState {
     }
 }
 
-// Gets keyboard and pointer proxies
-// No touch support yet
-impl Dispatch<wl_seat::WlSeat, ()> for WaylandState {
-    fn event(
-        state: &mut Self,
-        seat: &wl_seat::WlSeat,
-        event: wl_seat::Event,
-        _: &(),
-        _: &Connection,
-        qh: &QueueHandle<Self>,
-    ) {
-        if let wl_seat::Event::Capabilities { capabilities: WEnum::Value(capability) } = event {
-            // capabilities can be re-announced, only create each device once
-            if capability.contains(wl_seat::Capability::Keyboard) && state.keyboard.is_none() {
-                state.keyboard = Some(seat.get_keyboard(qh, ()));
-            }
-            if capability.contains(wl_seat::Capability::Pointer) && state.pointer.is_none() {
-                state.pointer = Some(seat.get_pointer(qh, ()));
-            }
-        }
-    }
-}
-
-impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandState {
-    fn event(
-        own_state: &mut Self,
-        _: &wl_keyboard::WlKeyboard,
-        event: wl_keyboard::Event,
-        _: &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-        match event {
-            wl_keyboard::Event::Keymap { fd, size, .. } => {
-                let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
-                let keymap_result = unsafe {
-                    xkb::Keymap::new_from_fd(
-                        &context,
-                        fd,
-                        size as usize,
-                        xkb::KEYMAP_FORMAT_TEXT_V1,
-                        xkb::KEYMAP_COMPILE_NO_FLAGS,
-                    )
-                };
-                match keymap_result {
-                    Ok(Some(keymap)) => own_state.keymap_state = Some(xkb::State::new(&keymap)),
-                    Ok(None) => eprintln!("raclettui: unable to compile keymap"),
-                    Err(e) => eprintln!("raclettui: error reading keymap: {}", e),
-                }
-            }
-            wl_keyboard::Event::Key { key, state: WEnum::Value(key_state), .. } => {
-                if let Some(keymap_state) = &own_state.keymap_state {
-                    let window_event =
-                        WindowEvent::new_keyboard_event(keymap_state, key, key_state as u32);
-                    own_state.events.push(window_event);
-                }
-            }
-            wl_keyboard::Event::Modifiers {
-                mods_depressed,
-                mods_latched,
-                mods_locked,
-                group,
-                ..
-            } => {
-                if let Some(keymap_state) = own_state.keymap_state.as_mut() {
-                    keymap_state.update_mask(mods_depressed, mods_latched, mods_locked, 0, 0, group);
-                }
-            }
-            _ => {}
-        }
-    }
-}
-
-impl Dispatch<wl_pointer::WlPointer, ()> for WaylandState {
-    fn event(
-        own_state: &mut Self,
-        _: &wl_pointer::WlPointer,
-        event: wl_pointer::Event,
-        _: &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-        let window_event = match event {
-            wl_pointer::Event::Enter { surface_x, surface_y, .. } => {
-                WindowEvent::new_pointer_enter_event(surface_x, surface_y)
-            }
-            wl_pointer::Event::Motion { surface_x, surface_y, .. } => {
-                WindowEvent::new_pointer_motion_event(surface_x, surface_y)
-            }
-            wl_pointer::Event::Leave { .. } => WindowEvent::new_pointer_leave_event(),
-            wl_pointer::Event::Axis { axis: WEnum::Value(axis), value, .. } => match axis {
-                wl_pointer::Axis::VerticalScroll => {
-                    WindowEvent::new_pointer_axis_event(AxisCode::VerticalScroll, value)
-                }
-                wl_pointer::Axis::HorizontalScroll => {
-                    WindowEvent::new_pointer_axis_event(AxisCode::HorizontalScroll, value)
-                }
-                _ => return,
-            },
-            wl_pointer::Event::Button { button, state: WEnum::Value(value), .. } => {
-                WindowEvent::new_pointer_button_event(button, value as u32)
-            }
-            _ => return,
-        };
-        own_state.events.push(window_event);
-    }
-}
-
 // ignore unused
 delegate_noop!(WaylandState: ignore wl_compositor::WlCompositor);
 delegate_noop!(WaylandState: ignore wl_surface::WlSurface);
-delegate_noop!(WaylandState: ignore wl_shm::WlShm);
-delegate_noop!(WaylandState: ignore wl_shm_pool::WlShmPool);
-delegate_noop!(WaylandState: ignore wl_buffer::WlBuffer);
 delegate_noop!(WaylandState: ignore ZwlrLayerShellV1);

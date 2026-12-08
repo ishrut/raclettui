@@ -18,12 +18,7 @@ Build terminal-themed Wayland layer shell applications with Rust. Powered by [Ra
 
 **Raclettui** creates windows using the [wlr layer shell] protocol and implements the [Ratatui] `Backend` trait for them, so terminal style UIs can be drawn into bars, panels, launchers, notifications, overlays and lock screens. Any Ratatui application can be turned into a layer shell window by switching its backend.
 
-It has two rendering backends:
-
-| Backend | Created with | Rendering |
-|---------|--------------|-----------|
-| `CpuWindow` | `WindowBuilder::init_cpu()` | Software rendering into a shared memory buffer. No GPU needed. |
-| `WgpuWindow` | `WindowBuilder::init_wgpu()` | Hardware accelerated with `wgpu` and `glyphon`. Supports bold and italic text. |
+Windows are rendered on the GPU with `wgpu`. Input is read with an API modelled on crossterm's (`event::poll`, `event::read`, `Event::Key`, `Event::Mouse`, ...), so porting an app written for Ratatui's crossterm backend is mostly a matter of changing imports.
 
 This project is still under active development. Expect bugs and breaking changes, but it works if you would like to try it out. It was developed to cook a UI for my own project, as no UI library in the Rust ecosystem implementing the layer shell protocol was to my liking.
 
@@ -38,10 +33,12 @@ cargo add raclettui ratatui
 Here is a minimal example:
 
 ```rust no_run
+use std::time::Duration;
+
 use raclettui::{
     WindowBuilder,
     layer::{Anchor, Layer, KeyboardInteractivity},
-    events::{WindowEvent, KeyCode},
+    event::{self, Event, KeyCode, KeyEventKind},
 };
 use ratatui::{
     Terminal,
@@ -49,7 +46,7 @@ use ratatui::{
     widgets::{Block, Paragraph},
 };
 
-fn main() -> Result<(), raclettui::Error> {
+fn main() -> std::io::Result<()> {
     let window = WindowBuilder::new()
         .set_namespace("example")
         .set_width(300)
@@ -60,10 +57,7 @@ fn main() -> Result<(), raclettui::Error> {
         // .set_font_path("fonts/Some-Mono-Font.ttf") // defaults to the system monospace font
         .set_font_size(18.)
         .set_bg_alpha(0.5)
-        .init_wgpu()?; // or .init_cpu()?
-
-    // grab the event queue before the terminal takes ownership of the window
-    let events = window.get_event_queue();
+        .build()?;
     let mut terminal = Terminal::new(window)?;
 
     loop {
@@ -75,11 +69,11 @@ fn main() -> Result<(), raclettui::Error> {
             f.render_widget(paragraph, f.area());
         })?;
 
-        for event in events.drain() {
-            match event {
-                // key events are sent for both presses and releases
-                WindowEvent::Keyboard(key) if key.is_press() && key.code == KeyCode::Char('q') => return Ok(()),
-                WindowEvent::Closed => return Ok(()),
+        // same as with crossterm
+        if event::poll(Duration::from_millis(100))? {
+            match event::read()? {
+                Event::Key(key) if key.kind == KeyEventKind::Press && key.code == KeyCode::Char('q') => return Ok(()),
+                Event::Closed => return Ok(()),
                 _ => {}
             }
         }
@@ -96,7 +90,7 @@ fn main() -> Result<(), raclettui::Error> {
 | Method | Description |
 |--------|-------------|
 | `set_width` / `set_height` | Size in pixels. `0` lets the compositor decide, which requires anchoring to both opposite edges. |
-| `set_anchor` / `set_anchors` | Screen edges to attach to. Anchors combine: `Top + Left + Right` makes a full-width bar. |
+| `set_anchor` | Screen edge to attach to. Calls combine: `Top`, `Left` and `Right` make a full-width bar. |
 | `set_layer` | `Background`, `Bottom`, `Top` or `Overlay`. |
 | `set_margin` | Distance from the anchored edges, `(top, right, bottom, left)`. |
 | `set_exclusive_zone` | Space reserved for the surface so other windows do not cover it. |
@@ -105,22 +99,26 @@ fn main() -> Result<(), raclettui::Error> {
 | `set_namespace` | Name compositors use to identify the surface, e.g. in window rules. |
 | `set_font_path` / `set_font_size` | Monospace font file and size in pixels. Defaults to the system monospace font at 17px. |
 | `set_bg_alpha` / `set_fg_alpha` | Opacity of the background and of the text, from `0.0` to `1.0`. |
+| `set_keyboard_enhancement_flags` | Like crossterm's `PushKeyboardEnhancementFlags`: `REPORT_EVENT_TYPES` adds key repeat / release events. |
 
 ### Events
 
-Input is read from Wayland while the window waits for the compositor, which happens inside every `terminal.draw`. Events are pushed to a `WindowEventQueue` obtained with `get_event_queue()`:
+The `raclettui::event` module mirrors `crossterm::event`:
 
-- `WindowEvent::Keyboard(KeyEvent)` with the key code, `is_press()` / `is_release()` / `is_repeat()` and the shift, ctrl and alt modifiers
-- `WindowEvent::Pointer(MouseEvent)` for motion, enter, leave, buttons and scrolling, in surface pixels
-- `WindowEvent::Resize { width, height }` when the compositor resizes the surface, the Ratatui grid follows automatically
-- `WindowEvent::Closed` when the compositor closes the surface
+- `event::poll(timeout)` waits up to `timeout` for an event, `event::read()` blocks until one is available. With several windows, use `window.event_reader()` instead.
+- `Event::Key(KeyEvent)` with `code`, `modifiers` (`SHIFT`, `CONTROL`, `ALT`, `SUPER`), `kind` and `state`. Only presses are reported unless `REPORT_EVENT_TYPES` is set. Keys repeat at the compositor's rate, dead keys and compose sequences work.
+- `Event::Mouse(MouseEvent)` with `kind` (`Down`, `Up`, `Drag`, `Moved`, `ScrollUp`, ...), `column` and `row` **in cells**, ready to compare with Ratatui `Rect`s, and `modifiers`.
+- `Event::Resize(columns, rows)` when the number of cells changes, the Ratatui grid follows automatically.
+- `Event::FocusGained` / `Event::FocusLost` for keyboard focus.
+- `Event::Closed` when the compositor closes the surface (not part of crossterm).
+
+`raclettui::Error` converts into `std::io::Error`, so functions returning `std::io::Result` work as with crossterm. The `crossterm` cargo feature adds conversions into the `crossterm::event` types.
 
 ## Examples
 
 ```sh
-cargo run --example cpu_ratatui      # minimal app on the CPU backend
-cargo run --example wgpu_ratatui     # the same app on the wgpu backend
-cargo run --example menu             # keyboard / mouse driven launcher menu (add -- --wgpu for the GPU)
+cargo run --example wgpu_ratatui     # minimal app, shows the last clicked cell
+cargo run --example menu             # keyboard / mouse driven launcher menu
 cargo run --example bar              # full-width status bar with an exclusive zone
 cargo run --example wgpu_grid        # draws cells directly, without Ratatui
 ```

@@ -3,6 +3,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use crate::event::KeyboardEnhancementFlags;
 use crate::layer::{Layer, Anchor};
 use crate::KeyboardInteractivity;
 use crate::Error;
@@ -11,10 +12,8 @@ use crate::Error;
 ///
 /// `WindowBuilder` follows the builder pattern, allowing ergonomic,
 /// chained configuration of layer-shell parameters before the final
-/// window object is created.
-/// Use [`init_cpu`](WindowBuilder::init_cpu) for a window using cpu rendering
-/// and [`init_wgpu`](WindowBuilder::init_wgpu) for a window using gpu rendering.
-/// Both return a window implementing ratatui's
+/// window object is created with [`build`](WindowBuilder::build), which
+/// returns a window implementing ratatui's
 /// [`Backend`](ratatui_core::backend::Backend) trait.
 ///
 /// This builder is designed for configuring:
@@ -49,7 +48,7 @@ use crate::Error;
 ///     .set_anchor(Anchor::Right)
 ///     .set_exclusive_zone(30)
 ///     .set_layer(Layer::Top)
-///     .init_cpu()?;
+///     .build()?;
 /// # Ok::<(), raclettui::Error>(())
 /// ```
 #[derive(Debug, Clone)]
@@ -103,6 +102,10 @@ pub struct WindowBuilder {
 
     /// Opacity of the text, from `0.0` (transparent) to `1.0` (opaque).
     pub fg_alpha: f32,
+
+    /// Which key events are reported, see
+    /// [`set_keyboard_enhancement_flags`](Self::set_keyboard_enhancement_flags).
+    pub keyboard_enhancement_flags: KeyboardEnhancementFlags,
 }
 
 impl std::default::Default for WindowBuilder {
@@ -118,9 +121,10 @@ impl std::default::Default for WindowBuilder {
     /// - No exclusive edge
     /// - System monospace font at 17px
     /// - Fully opaque background and text
+    /// - No keyboard enhancement flags (only key presses are reported)
     fn default() -> Self {
         Self {
-            namespace: "".to_string(),
+            namespace: "raclettui".to_string(),
             width: 0,
             height: 0,
             anchors: Anchor::empty(),
@@ -132,7 +136,8 @@ impl std::default::Default for WindowBuilder {
             font_path: None,
             font_size: 17.0,
             bg_alpha: 1.0,
-            fg_alpha: 1.0
+            fg_alpha: 1.0,
+            keyboard_enhancement_flags: KeyboardEnhancementFlags::empty(),
         }
     }
 }
@@ -159,7 +164,7 @@ impl WindowBuilder {
     ///
     /// This method may be called multiple times to combine anchors.
     pub fn set_anchor(mut self, anchor: Anchor) -> Self {
-        self.anchors = anchor;
+        self.anchors |= anchor;
         self
     }
 
@@ -241,10 +246,20 @@ impl WindowBuilder {
         self
     }
 
-    // /// All anchors combined into a single bitflag value.
-    // pub(crate) fn anchor_flags(&self) -> Anchor {
-    //     self.anchors.iter().fold(Anchor::empty(), |acc, anchor| acc | *anchor)
-    // }
+    /// Sets which key events are reported, the equivalent of crossterm's
+    /// `PushKeyboardEnhancementFlags`.
+    ///
+    /// By default only key presses are reported, with key repeats reported
+    /// as presses, like crossterm in a regular terminal.
+    /// [`REPORT_EVENT_TYPES`](KeyboardEnhancementFlags::REPORT_EVENT_TYPES)
+    /// also reports repeats and releases with their own
+    /// [`KeyEventKind`](crate::event::KeyEventKind), and
+    /// [`REPORT_ALL_KEYS_AS_ESCAPE_CODES`](KeyboardEnhancementFlags::REPORT_ALL_KEYS_AS_ESCAPE_CODES)
+    /// reports modifier and lock keys on their own.
+    pub fn set_keyboard_enhancement_flags(mut self, flags: KeyboardEnhancementFlags) -> Self {
+        self.keyboard_enhancement_flags = flags;
+        self
+    }
 
     /// Reads the configured font file, or the system monospace font.
     fn font_data(&self) -> Result<Vec<u8>, Error> {

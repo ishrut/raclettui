@@ -14,7 +14,7 @@ fn main() -> Result<(), raclettui::Error> {
         .set_anchor(Anchor::Top)
         .set_font_size(18.)
         .set_bg_alpha(0.5)
-        .init_wgpu()?;
+        .build()?;
 
     let (cols, rows) = window.grid_size();
     println!("cols: {cols}, rows: {rows}");

@@ -1431,7 +1431,9 @@ checksum = "69cdb34c158ceb288df11e18b4bd39de994f6657d83847bdffdbd7f346754b0f"
 name = "raclettui"
 version = "0.4.0"
 dependencies = [
+ "bitflags 2.11.0",
  "bytemuck",
+ "crossterm",
  "fontdb",
  "fontdue",
  "glyphon",
@@ -1439,6 +1441,7 @@ dependencies = [
  "ratatui",
  "ratatui-core",
  "raw-window-handle 0.6.2",
+ "rustix",
  "wayland-backend",
  "wayland-client",
  "wayland-protocols-wlr",

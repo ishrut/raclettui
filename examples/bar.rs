@@ -6,11 +6,11 @@
 //! Run with: `cargo run --example bar`
 //! Exit with Ctrl+C.
 
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use raclettui::{
     WindowBuilder,
-    events::WindowEvent,
+    event::{self, Event},
     layer::{Anchor, Layer},
 };
 use ratatui::{
@@ -23,18 +23,19 @@ use ratatui::{
 
 const HEIGHT: u32 = 24;
 
-fn main() -> Result<(), raclettui::Error> {
+fn main() -> std::io::Result<()> {
     let window = WindowBuilder::new()
         .set_namespace("bar")
         .set_height(HEIGHT)
-        .set_anchors(vec![Anchor::Top, Anchor::Left, Anchor::Right])
+        .set_anchor(Anchor::Top)
+        .set_anchor(Anchor::Left)
+        .set_anchor(Anchor::Right)
         .set_exclusive_zone(HEIGHT as i32)
         .set_layer(Layer::Top)
         .set_font_size(16.)
         .set_bg_alpha(0.9)
-        .init_cpu()?;
+        .build()?;
 
-    let events = window.get_event_queue();
     let mut terminal = Terminal::new(window)?;
     let mut resizes = 0;
 
@@ -56,10 +57,11 @@ fn main() -> Result<(), raclettui::Error> {
             f.render_widget(Paragraph::new(clock).style(Style::new().fg(Color::Cyan)).right_aligned(), right);
         })?;
 
-        for event in events.drain() {
-            match event {
-                WindowEvent::Resize { .. } => resizes += 1,
-                WindowEvent::Closed => return Ok(()),
+        // redraw the clock about once a second, or earlier on input
+        if event::poll(Duration::from_secs(1))? {
+            match event::read()? {
+                Event::Resize(..) => resizes += 1,
+                Event::Closed => return Ok(()),
                 _ => {}
             }
         }

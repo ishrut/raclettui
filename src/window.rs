@@ -1,10 +1,12 @@
+use std::cell::RefCell;
 use std::ffi::c_void;
 use std::ptr::NonNull;
+use std::rc::Rc;
 use pollster::FutureExt as _;
 
 use ratatui_core::layout::Position;
 use ratatui_core::style::Modifier;
-use wayland_client::{Connection, EventQueue, Proxy};
+use wayland_client::Proxy;
 use raw_window_handle::{
     RawDisplayHandle, RawWindowHandle, WaylandDisplayHandle, WaylandWindowHandle,
 };
@@ -12,36 +14,16 @@ use raw_window_handle::{
 use super::render::GridRenderer;
 use super::utils;
 use crate::colors::RaclettuiColor;
-use crate::events::{WindowEvent, WindowEventQueue};
-use crate::wayland::{self, WaylandState};
+use crate::event::{self, Event, EventReader};
+use crate::input::GridMetrics;
+use crate::wayland::{self, Wayland};
 use crate::Error;
 use crate::WindowBuilder;
 
 /// A layer-shell window rendered on the GPU with `wgpu`.
 ///
-/// Cell backgrounds are drawn as quads and text is rendered with `glyphon`.
-/// Create it with [`WindowBuilder::init_wgpu`] and pass it to
-/// [`ratatui::Terminal::new`]:
-///
-/// ```no_run
-/// use raclettui::{WindowBuilder, Anchor};
-/// use ratatui::{Terminal, widgets::Paragraph};
-///
-/// let window = WindowBuilder::new()
-///     .set_width(400)
-///     .set_height(200)
-///     .set_anchor(Anchor::Top)
-///     .init_wgpu()?;
-/// let mut terminal = Terminal::new(window)?;
-/// terminal.draw(|f| f.render_widget(Paragraph::new("Hello"), f.area()))?;
-/// # Ok::<(), raclettui::Error>(())
-/// ```
-///
-/// Each `Terminal::draw` blocks until the compositor is ready for a new
-/// frame, which paces the application to the refresh rate of the output
-/// and dispatches pending input events.
-///
-/// [`ratatui::Terminal::new`]: https://docs.rs/ratatui/latest/ratatui/struct.Terminal.html#method.new
+/// Create it with [`WindowBuilder::build`], pass it to ratatui's
+/// `Terminal::new` and read input with [`event::poll`] / [`event::read`].
 pub struct WgpuWindow {
     // fields are dropped in declaration order: gpu resources first, then the
     // wgpu surface and finally the wayland objects it points to
@@ -52,27 +34,19 @@ pub struct WgpuWindow {
     wgpu_config: wgpu::SurfaceConfiguration,
     pub(crate) cursor: Position,
 
-    pub(crate) state: WaylandState,
-    event_queue: EventQueue<WaylandState>,
-    _conn: Connection,
+    /// Shared with the window's [`EventReader`]s.
+    wayland: Rc<RefCell<Wayland>>,
 }
 
 impl WindowBuilder {
-    /// Creates a window using the wgpu rendering backend.
-    ///
     /// Connects to the compositor, creates the layer surface, waits for it
     /// to be configured and sets up a wgpu device rendering to it.
     ///
-    /// # Errors
-    ///
-    /// - [`Error::WaylandConnectError`] if no Wayland compositor is running.
-    /// - [`Error::MissingGlobal`] if the compositor lacks layer shell support.
-    /// - [`Error::InvalidConfiguration`] for an invalid size / anchor combination.
-    /// - [`Error::WgpuAdapterError`] / [`Error::WgpuRequestDeviceError`] if no usable GPU is found.
-    /// - [`Error::IoError`] or [`Error::FontLoadingError`] if the font cannot be loaded.
-    pub fn init_wgpu(self) -> Result<WgpuWindow, Error> {
+    /// The window becomes the source of the free [`event::poll`] and
+    /// [`event::read`] functions on this thread.
+    pub fn build(self) -> Result<WgpuWindow, Error> {
         let font_system = self.get_font_system()?;
-        let (conn, event_queue, state) = wayland::connect(&self)?;
+        let mut wayland = wayland::connect(&self)?;
 
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
             backends: wgpu::Backends::default(),
@@ -81,14 +55,15 @@ impl WindowBuilder {
             backend_options: wgpu::BackendOptions::default(),
         });
 
-        let display_ptr = NonNull::new(conn.backend().display_ptr() as *mut c_void)
+        let display_ptr = NonNull::new(wayland.conn.backend().display_ptr() as *mut c_void)
             .ok_or(Error::WgpuWindowError)?;
-        let surface = state.surface.as_ref().ok_or(Error::WaylandSurfaceConfigurationError)?;
+        let surface = wayland.state.surface.as_ref().ok_or(Error::WaylandSurfaceConfigurationError)?;
         let surface_ptr = NonNull::new(surface.id().as_ptr() as *mut c_void)
             .ok_or(Error::WgpuWindowError)?;
 
         // SAFETY: the display and surface outlive the wgpu surface, which is
-        // dropped first (see the field order of `WgpuWindow`).
+        // dropped first (see the field order of `WgpuWindow`). Event readers
+        // may keep the wayland objects alive even longer.
         let wgpu_surface = unsafe {
             instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::RawHandle {
                 raw_display_handle: RawDisplayHandle::Wayland(WaylandDisplayHandle::new(display_ptr)),
@@ -119,17 +94,21 @@ impl WindowBuilder {
             .block_on()
             .map_err(Error::WgpuRequestDeviceError)?;
 
-        let wgpu_config = utils::wgpu_get_surface_config(&wgpu_surface, &adapter, state.width, state.height)?;
+        let wgpu_config = utils::wgpu_get_surface_config(&wgpu_surface, &adapter, wayland.state.width, wayland.state.height)?;
 
         wgpu_surface.configure(&wgpu_device, &wgpu_config);
 
         let grid_renderer = GridRenderer::new(
-            font_system,
             &wgpu_config,
             &wgpu_device,
             &wgpu_queue,
             &self,
         )?;
+
+        wayland.state.input.grid = grid_metrics(&grid_renderer);
+        let wayland = Rc::new(RefCell::new(wayland));
+        // the free `event::poll` / `event::read` functions read this window
+        event::set_current(&wayland);
 
         Ok(WgpuWindow {
             grid_renderer,
@@ -138,30 +117,19 @@ impl WindowBuilder {
             wgpu_queue,
             wgpu_config,
             cursor: Position::ORIGIN,
-            state,
-            event_queue,
-            _conn: conn,
+            wayland,
         })
     }
 }
 
 impl WgpuWindow {
-    /// Blocks until at least one Wayland event was received and dispatches it.
+    /// Returns a handle reading this window's [`Event`]s.
     ///
-    /// Input events are pushed to the [`WindowEventQueue`]. This is only needed
-    /// when not drawing, as drawing already dispatches events.
-    pub fn update(&mut self) -> Result<(), Error> {
-        self.event_queue
-            .blocking_dispatch(&mut self.state)
-            .map_err(Error::WaylandDispatchError)?;
-        Ok(())
-    }
-
-    /// Returns a handle to the queue receiving this window's input events.
-    ///
-    /// Call this before moving the window into a ratatui `Terminal`.
-    pub fn get_event_queue(&self) -> WindowEventQueue {
-        self.state.events.clone()
+    /// Only needed with several windows on one thread, otherwise use
+    /// [`event::poll`] and [`event::read`]. Call this before moving the window
+    /// into a ratatui `Terminal`.
+    pub fn event_reader(&self) -> EventReader {
+        EventReader { wayland: self.wayland.clone() }
     }
 
     /// Window width in pixels.
@@ -199,18 +167,27 @@ impl WgpuWindow {
     /// Waits until the compositor is ready for a new frame and renders the grid.
     ///
     /// If the compositor resized the surface in the meantime, the grid is
-    /// resized and cleared and a [`WindowEvent::Resize`] is emitted, ratatui
-    /// then redraws everything on its next draw.
+    /// resized and cleared and, if the number of cells changed, an
+    /// [`Event::Resize`] is emitted. ratatui then redraws everything on its
+    /// next draw.
     pub fn render(&mut self) -> Result<(), Error> {
-        wayland::wait_for_frame(&mut self.event_queue, &mut self.state)?;
+        let mut wayland = self.wayland.borrow_mut();
+        wayland.wait_for_frame()?;
 
-        let (width, height) = (self.state.width, self.state.height);
+        let (width, height) = (wayland.state.width, wayland.state.height);
         if (width, height) != (self.wgpu_config.width, self.wgpu_config.height) {
             self.wgpu_config.width = width;
             self.wgpu_config.height = height;
             self.wgpu_surface.configure(&self.wgpu_device, &self.wgpu_config);
             self.grid_renderer.resize(width, height);
-            self.state.events.push(WindowEvent::new_resize_event(width, height));
+
+            let old = wayland.state.input.grid;
+            let new = grid_metrics(&self.grid_renderer);
+            wayland.state.input.grid = new;
+            // like a terminal, only a change of the cell grid is reported
+            if (old.cols, old.rows) != (new.cols, new.rows) {
+                wayland.state.input.push(Event::Resize(new.cols, new.rows));
+            }
         }
 
         let output = match self.wgpu_surface.get_current_texture() {
@@ -223,7 +200,7 @@ impl WgpuWindow {
             }
             Err(wgpu::SurfaceError::Timeout) => {
                 // nothing was committed so no frame callback will fire, retry on the next frame
-                self.state.needs_redraw = true;
+                wayland.state.needs_redraw = true;
                 return Ok(());
             }
             Err(e) => return Err(Error::WgpuSurfaceError(e)),
@@ -267,9 +244,20 @@ impl WgpuWindow {
         self.wgpu_queue.submit(std::iter::once(encoder.finish()));
 
         // the frame callback must be requested before present() commits the surface
-        let qh = self.event_queue.handle();
-        self.state.request_frame(&qh)?;
+        let qh = wayland.queue.handle();
+        wayland.state.request_frame(&qh)?;
         output.present();
         Ok(())
+    }
+}
+
+/// Cell geometry of the renderer, used to map pointer positions to cells.
+fn grid_metrics(renderer: &GridRenderer) -> GridMetrics {
+    let grid = &renderer.grid;
+    GridMetrics {
+        cell_width: f64::from(grid.cell_width),
+        cell_height: f64::from(grid.cell_height),
+        cols: grid.cols.min(u32::from(u16::MAX)) as u16,
+        rows: grid.rows.min(u32::from(u16::MAX)) as u16,
     }
 }
