@@ -108,6 +108,9 @@ pub struct WindowBuilder {
     /// [`set_incremental_rendering`](Self::set_incremental_rendering).
     pub incremental_rendering: bool,
 
+    /// Let pointer events through, see [`set_click_through`](Self::set_click_through).
+    pub click_through: bool,
+
     /// Which key events are reported, see
     /// [`set_keyboard_enhancement_flags`](Self::set_keyboard_enhancement_flags).
     pub keyboard_enhancement_flags: KeyboardEnhancementFlags,
@@ -148,6 +151,7 @@ impl std::default::Default for WindowBuilder {
             fg_alpha: 1.0,
             text_gamma: 1.0,
             incremental_rendering: false,
+            click_through: false,
             keyboard_enhancement_flags: KeyboardEnhancementFlags::empty(),
             output: None,
         }
@@ -279,6 +283,14 @@ impl WindowBuilder {
     /// bars. Disabled by default; ignored if the surface can't be copied to.
     pub fn set_incremental_rendering(mut self, enabled: bool) -> Self {
         self.incremental_rendering = enabled;
+        self
+    }
+
+    /// Lets pointer events through the window to what is below it (an empty
+    /// input region), for overlays such as on-screen displays. The window
+    /// then gets no mouse events. Disabled by default.
+    pub fn set_click_through(mut self, enabled: bool) -> Self {
+        self.click_through = enabled;
         self
     }
 

@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use wayland_backend::client::WaylandError;
 use wayland_client::{
     Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum, delegate_noop,
-    protocol::{wl_callback, wl_compositor, wl_data_device_manager, wl_output, wl_registry, wl_seat, wl_surface},
+    protocol::{wl_callback, wl_compositor, wl_data_device_manager, wl_output, wl_region, wl_registry, wl_seat, wl_surface},
 };
 use wayland_protocols::ext::session_lock::v1::client::{
     ext_session_lock_manager_v1::ExtSessionLockManagerV1,
@@ -340,6 +340,15 @@ impl Wayland {
             configure_layer_surface(&layer_surface, builder);
             Role::Layer(layer_surface)
         })?;
+        // an empty input region: pointer events go to what is below
+        if builder.click_through
+            && let Some(region) = self.state.compositor.as_ref().map(|c| c.create_region(&qh, ()))
+        {
+            if let Some(surface) = self.state.surface_mut(id) {
+                surface.surface.set_input_region(Some(&region));
+            }
+            region.destroy();
+        }
         if let Some(surface) = self.state.surface_mut(id) {
             surface.requested_width = builder.width;
             surface.requested_height = builder.height;
@@ -771,6 +780,7 @@ impl Dispatch<wl_callback::WlCallback, SurfaceId> for WaylandState {
 
 // ignore unused
 delegate_noop!(WaylandState: ignore wl_compositor::WlCompositor);
+delegate_noop!(WaylandState: ignore wl_region::WlRegion);
 delegate_noop!(WaylandState: ignore WpFractionalScaleManagerV1);
 delegate_noop!(WaylandState: ignore WpViewporter);
 delegate_noop!(WaylandState: ignore WpViewport);
