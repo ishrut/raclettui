@@ -15,12 +15,17 @@
 //!   [`crate::atlas`]) and looked up through an array for ASCII.
 //! - When nothing changed no frame is rendered at all, see
 //!   [`GridRenderer::needs_render`].
+//! - Image placeholder cells (see [`crate::placeholder`]) show a cell sized
+//!   tile of an image from the image atlas ([`crate::image_atlas`]), in the
+//!   same draw call.
 
 use bytemuck::{Pod, Zeroable};
 use ratatui_core::buffer::Cell;
 use ratatui_core::style::Modifier;
 
 use crate::atlas::{GlyphAtlas, NO_GLYPH};
+use crate::image_atlas::ImageAtlas;
+use crate::placeholder;
 use crate::builder::WindowBuilder;
 use crate::colors::{RaclettuiColor, cell_colors};
 use crate::font::{CellMetrics, FontSet, FontStyle};
@@ -30,6 +35,8 @@ use crate::Error;
 const UNDERLINE: u32 = 1 << 24;
 /// Packed glyph word flag: draw a strikethrough.
 const STRIKETHROUGH: u32 = 1 << 25;
+/// Packed glyph word flag: the slot is a tile in the image atlas.
+const IMAGE: u32 = 1 << 26;
 /// Bits of the packed glyph word that come from the atlas.
 const GLYPH_BITS: u32 = crate::atlas::SLOT_MASK | crate::atlas::GLYPH_COLOR;
 /// Uniform value of a hidden cursor.
@@ -44,6 +51,8 @@ const TEXT_WIDE: u32 = 1 << 24;
 /// Cell text flag: the low 21 bits are an index into the cluster interner,
 /// not a character.
 const TEXT_CLUSTER: u32 = 1 << 25;
+/// Cell text flag: the cell shows an image tile, see `GridRenderer::image_cells`.
+const TEXT_IMAGE: u32 = 1 << 26;
 /// Bits of the cell text holding the character or cluster index.
 const TEXT_VALUE: u32 = 0x1F_FFFF;
 /// The cluster interner is compacted when it grows beyond this.
@@ -69,7 +78,7 @@ struct Uniforms {
     cols: u32,
     cursor: u32,
     slots_per_row: u32,
-    _pad: u32,
+    image_slots_per_row: u32,
     /// underline y, strikethrough y, thickness, inverse text gamma
     lines: [f32; 4],
 }
@@ -93,6 +102,7 @@ pub(crate) struct GridRenderer {
     queue: wgpu::Queue,
     fonts: FontSet,
     atlas: GlyphAtlas,
+    images: ImageAtlas,
     metrics: CellMetrics,
 
     cols: u32,
@@ -105,6 +115,9 @@ pub(crate) struct GridRenderer {
     /// Grapheme clusters (symbols of more than one character) shown in cells.
     clusters: Vec<Box<str>>,
     cluster_ids: std::collections::HashMap<Box<str>, u32>,
+    /// Image tile `(id, row, col)` shown by each cell with [`TEXT_IMAGE`],
+    /// kept to re-resolve tiles after a scale change.
+    image_cells: std::collections::HashMap<u32, (u32, u32, u32)>,
     blank: CellInstance,
     /// Damaged `[start, end)` column span per row, empty when `start >= end`.
     damage: Vec<(u32, u32)>,
@@ -124,7 +137,8 @@ pub(crate) struct GridRenderer {
     uniforms_dirty: bool,
     bind_group_layout: wgpu::BindGroupLayout,
     bind_group: wgpu::BindGroup,
-    bind_generation: u64,
+    /// Generations of the glyph and image atlas the bind group was made with.
+    bind_generation: (u64, u64),
     pipeline: wgpu::RenderPipeline,
 
     /// Alpha bytes applied to ratatui cells, precomputed so the hot path
@@ -180,6 +194,7 @@ impl GridRenderer {
                 },
                 texture_entry(1),
                 texture_entry(2),
+                texture_entry(3),
             ],
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -227,8 +242,9 @@ impl GridRenderer {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let bind_group = create_bind_group(device, &bind_group_layout, &uniform_buffer, &atlas);
-        let bind_generation = atlas.generation;
+        let images = ImageAtlas::new(device, metrics.width, metrics.height);
+        let bind_group = create_bind_group(device, &bind_group_layout, &uniform_buffer, &atlas, &images);
+        let bind_generation = (atlas.generation, images.generation);
         let instance_buffer = create_instance_buffer(device, 1);
 
         let (fg, bg) = cell_colors(&Cell::default());
@@ -243,6 +259,7 @@ impl GridRenderer {
             queue: queue.clone(),
             fonts,
             atlas,
+            images,
             metrics,
             cols: 0,
             rows: 0,
@@ -250,6 +267,7 @@ impl GridRenderer {
             text: Vec::new(),
             clusters: Vec::new(),
             cluster_ids: std::collections::HashMap::new(),
+            image_cells: std::collections::HashMap::new(),
             blank,
             damage: Vec::new(),
             damaged: false,
@@ -314,16 +332,29 @@ impl GridRenderer {
         (self.atlas.evictions, self.atlas.resets)
     }
 
+    /// The image atlas, for tests.
+    #[cfg(all(test, feature = "image"))]
+    pub fn image_atlas(&mut self) -> &mut ImageAtlas {
+        self.uniforms_dirty = true;
+        &mut self.images
+    }
+
+    /// `(tiles, evictions)` of the image atlas, for tests.
+    #[cfg(all(test, feature = "image"))]
+    pub fn image_atlas_stats(&self) -> (usize, u32) {
+        (self.images.tile_count(), self.images.evictions)
+    }
+
     /// Atlas glyph of every cell, for tests.
     #[cfg(test)]
     pub fn visible_glyphs(&self) -> impl Iterator<Item = u32> + '_ {
-        self.cells.iter().map(|cell| cell.glyph & GLYPH_BITS)
+        self.cells.iter().filter(|cell| cell.glyph & IMAGE == 0).map(|cell| cell.glyph & GLYPH_BITS)
     }
 
     /// Bytes of GPU memory used by the atlas, instance and uniform buffers.
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn gpu_memory(&self) -> u64 {
-        self.atlas.memory() + self.instance_buffer.size() + self.uniform_buffer.size()
+        self.atlas.memory() + self.images.memory() + self.instance_buffer.size() + self.uniform_buffer.size()
     }
 
     /// Resizes the grid to fit `width * height` pixels and clears it.
@@ -340,6 +371,7 @@ impl GridRenderer {
             self.cells.resize(len, self.blank);
             self.text.clear();
             self.text.resize(len, ' ' as u32);
+            self.image_cells.clear();
             self.uniforms.cursor = NO_CURSOR;
         }
         self.damage.clear();
@@ -382,6 +414,17 @@ impl GridRenderer {
         self.preload_ascii();
         // re-resolve the glyphs of every cell in the new atlas
         self.reset_atlas();
+        // and the image tiles at the new cell size
+        let generation = self.images.generation + 1;
+        self.images = ImageAtlas::new(&self.device, m.width, m.height);
+        self.images.generation = generation;
+        self.uniforms.image_slots_per_row = self.images.slots_per_row();
+        let image_cells: Vec<_> = self.image_cells.iter().map(|(&index, &tile)| (index, tile)).collect();
+        for (index, (id, row, col)) in image_cells {
+            let glyph = self.image_glyph(id, (row, col));
+            let cell = &mut self.cells[index as usize];
+            cell.glyph = cell.glyph & !(GLYPH_BITS | IMAGE) | glyph;
+        }
         Ok(())
     }
 
@@ -397,6 +440,7 @@ impl GridRenderer {
             }
         }
         self.text.fill(' ' as u32);
+        self.image_cells.clear();
     }
 
     /// Shows the block cursor at `(col, row)`, or hides it.
@@ -426,6 +470,11 @@ impl GridRenderer {
         if symbol.is_empty() {
             // the trailing half of a wide character, already drawn
             return Ok(());
+        }
+        if let Some(tile) = placeholder::decode(symbol) {
+            let bg = cell_colors(cell).1.with_alpha_byte(self.bg_alpha);
+            let id = placeholder::color_id(cell.fg).unwrap_or(0);
+            return self.set_image_cell(col, row, id, tile, bg);
         }
         // ASCII (one byte) is never wide, skip the width lookup
         let wide = symbol.len() > 1 && unicode_width::UnicodeWidthStr::width(symbol) > 1;
@@ -494,13 +543,50 @@ impl GridRenderer {
         };
         let text = value | (style as u32) << 21 | if wide { TEXT_WIDE } else { 0 };
 
-        self.text[index] = text;
+        self.set_text(index, text);
         self.write(index, row, col, CellInstance { glyph: glyphs[0] | lines, fg, bg });
         if wide {
-            self.text[index + 1] = text | TEXT_WIDE_RIGHT;
+            self.set_text(index + 1, text | TEXT_WIDE_RIGHT);
             self.write(index + 1, row, col + 1, CellInstance { glyph: glyphs[1] | lines, fg, bg });
         }
         Ok(())
+    }
+
+    /// Shows tile `tile` (row, column) of image `id` in a cell, over `bg`.
+    /// A missing image or tile shows only the background.
+    pub fn set_image_cell(&mut self, col: u32, row: u32, id: u32, tile: (u32, u32), bg: RaclettuiColor) -> Result<(), Error> {
+        if col >= self.cols || row >= self.rows {
+            return Err(Error::OutOfBounds);
+        }
+        let index = (row * self.cols + col) as usize;
+        let glyph = self.image_glyph(id, tile);
+        self.text[index] = TEXT_IMAGE;
+        self.image_cells.insert(index as u32, (id, tile.0, tile.1));
+        self.write(index, row, col, CellInstance { glyph, fg: 0, bg: bg.pack() });
+        Ok(())
+    }
+
+    /// Packed glyph word of an image tile. When the image atlas is full,
+    /// tiles not on screen are evicted.
+    fn image_glyph(&mut self, id: u32, tile: (u32, u32)) -> u32 {
+        let lookup = |this: &mut Self| this.images.lookup(&this.device, &this.queue, id, tile);
+        let slot = match lookup(self) {
+            Ok(slot) => slot,
+            Err(_) => {
+                let live = self.cells.iter().filter(|cell| cell.glyph & IMAGE != 0).map(|cell| cell.glyph & crate::atlas::SLOT_MASK);
+                if self.images.evict_unused(live) > 0 { lookup(self).ok().flatten() } else { None }
+            }
+        };
+        slot.map_or(NO_GLYPH, |slot| IMAGE | slot)
+    }
+
+    /// Sets what a cell shows, forgetting the image tile it showed before.
+    #[inline]
+    fn set_text(&mut self, index: usize, text: u32) {
+        if self.text[index] & TEXT_IMAGE != 0 {
+            self.image_cells.remove(&(index as u32));
+        }
+        self.text[index] = text;
     }
 
     /// Index of `cluster` in the cluster interner.
@@ -545,7 +631,8 @@ impl GridRenderer {
         if let Ok(glyphs) = lookup(self) {
             return glyphs;
         }
-        if self.atlas.evict_unused(self.cells.iter().map(|cell| cell.glyph & GLYPH_BITS)) > 0
+        let live = self.cells.iter().filter(|cell| cell.glyph & IMAGE == 0).map(|cell| cell.glyph & GLYPH_BITS);
+        if self.atlas.evict_unused(live) > 0
             && let Ok(glyphs) = lookup(self)
         {
             return glyphs;
@@ -560,6 +647,10 @@ impl GridRenderer {
         let mut buf = [0; 4];
         for index in 0..self.cells.len() {
             let text = self.text[index];
+            if text & TEXT_IMAGE != 0 {
+                // image tiles are not in the glyph atlas
+                continue;
+            }
             let value = text & TEXT_VALUE;
             let symbol: &str = if text & TEXT_CLUSTER != 0 {
                 &self.clusters[value as usize]
@@ -641,15 +732,19 @@ impl GridRenderer {
             self.stats.upload_copies = self.upload_ranges.len();
             self.damaged = false;
         }
+        self.stats.uploaded_bytes += self.images.flush(&self.queue);
         if self.uniforms_dirty {
             self.uniforms.slots_per_row = self.atlas.slots_per_row();
+            self.uniforms.image_slots_per_row = self.images.slots_per_row();
             self.queue.write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&self.uniforms));
             self.stats.uploaded_bytes += size_of::<Uniforms>();
             self.uniforms_dirty = false;
         }
-        if self.bind_generation != self.atlas.generation {
-            self.bind_group = create_bind_group(&self.device, &self.bind_group_layout, &self.uniform_buffer, &self.atlas);
-            self.bind_generation = self.atlas.generation;
+        let generation = (self.atlas.generation, self.images.generation);
+        if self.bind_generation != generation {
+            self.bind_group =
+                create_bind_group(&self.device, &self.bind_group_layout, &self.uniform_buffer, &self.atlas, &self.images);
+            self.bind_generation = generation;
         }
         std::mem::take(&mut self.full_redraw)
     }
@@ -693,6 +788,7 @@ fn create_bind_group(
     layout: &wgpu::BindGroupLayout,
     uniforms: &wgpu::Buffer,
     atlas: &GlyphAtlas,
+    images: &ImageAtlas,
 ) -> wgpu::BindGroup {
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("Grid Bind Group"),
@@ -701,6 +797,7 @@ fn create_bind_group(
             wgpu::BindGroupEntry { binding: 0, resource: uniforms.as_entire_binding() },
             wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(atlas.mask_view()) },
             wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(atlas.color_view()) },
+            wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(images.view()) },
         ],
     })
 }

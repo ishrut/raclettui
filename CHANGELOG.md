@@ -25,6 +25,16 @@ project follows [Semantic Versioning](https://semver.org/).
   left the window (crossterm has no leave event).
 - `WindowBuilder::cell_size`: the cell size of the font, without a
   compositor or GPU, to size surfaces in cells before building them.
+- `widgets::image` (cargo feature `image`): images in the cell grid with
+  the API of ratatui-image (`Picker`, `Protocol`, `Image`,
+  `StatefulProtocol`, `StatefulImage`, `Resize`, `CropOptions`,
+  `ResizeEncodeRender`, `thread::ThreadProtocol`), and
+  `WgpuWindow::picker` / `Offscreen::picker`. Images are placeholder cells
+  naming cell sized tiles, uploaded once into an image atlas and drawn
+  texel for texel in the same draw call as the text. Images are resized in
+  premultiplied alpha (Catmull-Rom by default), freed when their protocol
+  is dropped, and resampled when the output scale changes.
+
 ### Changed
 
 - A connection can hold several surfaces. Dropping a `WgpuWindow` destroys

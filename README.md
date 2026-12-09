@@ -117,6 +117,20 @@ The `raclettui::event` module mirrors `crossterm::event`:
 
 `raclettui::Error` converts into `std::io::Error`, so functions returning `std::io::Result` work as with crossterm. The `crossterm` cargo feature adds conversions into the `crossterm::event` types.
 
+### Images
+
+With the `image` cargo feature, `raclettui::widgets::image` shows pictures in the cell grid. Its API is the one of [ratatui-image] (`Picker`, `Image`, `StatefulImage`, `Resize`, `thread::ThreadProtocol`), with the picker coming from the window instead of a terminal query:
+
+```rust ignore
+use raclettui::widgets::image::{Resize, StatefulImage};
+
+let picker = window.picker();
+let mut state = picker.new_resize_protocol(image::open("cover.png")?);
+terminal.draw(|f| f.render_stateful_widget(StatefulImage::default().resize(Resize::Fit(None)), f.area(), &mut state))?;
+```
+
+Images are drawn natively rather than through a terminal protocol. The widget writes placeholder cells naming tiles of the image (like kitty's Unicode placeholders), and the pixels reach the renderer once, out of band. Each tile is shown texel for texel from a GPU atlas in the same draw call as the text, so images stay sharp, can be partly covered or clipped, and cost nothing on frames where they don't change. Images are resized in premultiplied alpha with a Catmull-Rom filter by default, and an image that already fits is shown pixel for pixel. Enable the decoders you need (`png`, `jpeg`, ...) on your own `image` dependency.
+
 ## Example
 
 [`examples/launcher.rs`](https://github.com/ishrut/raclettui/blob/main/examples/launcher.rs) is a dmenu style launcher in an overlay surface: type to filter, pick with the keyboard or the mouse, the selection is printed to stdout.
@@ -124,6 +138,12 @@ The `raclettui::event` module mirrors `crossterm::event`:
 ```sh
 cargo run --example launcher
 ls /usr/bin | cargo run --example launcher
+```
+
+[`examples/image.rs`](https://github.com/ishrut/raclettui/blob/main/examples/image.rs) shows a picture, resized on a worker thread to fit, scale or crop to the window:
+
+```sh
+cargo run --example image --features image -- picture.png
 ```
 
 ## Demo
@@ -175,3 +195,4 @@ Licensed under either of [Apache License, Version 2.0](./LICENSE-APACHE) or [MIT
 ## Copyright
 
 Copyright © 2025, Ishrut
+[ratatui-image]: https://github.com/ratatui/ratatui-image

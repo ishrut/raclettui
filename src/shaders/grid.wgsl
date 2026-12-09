@@ -3,7 +3,8 @@
 // Instances only carry the packed glyph word and the two colors (12 bytes),
 // the cell position is derived from the instance index. Glyphs are read
 // with integer texel fetches from cell sized atlas slots, so there is no
-// sampler and no filtering. Colors are sRGB encoded and the output is
+// sampler and no filtering. Image tiles are read the same way from the
+// image atlas, already premultiplied. Colors are sRGB encoded and the output is
 // premultiplied alpha, which is what Wayland compositors expect.
 
 struct Uniforms {
@@ -16,7 +17,8 @@ struct Uniforms {
     cursor: u32,
     // atlas slots per texture row
     slots_per_row: u32,
-    _pad: u32,
+    // image atlas slots per texture row
+    image_slots_per_row: u32,
     // underline y, strikethrough y, line thickness (pixels, cell local),
     // inverse text gamma
     lines: vec4<f32>,
@@ -25,11 +27,13 @@ struct Uniforms {
 @group(0) @binding(0) var<uniform> u: Uniforms;
 @group(0) @binding(1) var mask_atlas: texture_2d<f32>;
 @group(0) @binding(2) var color_atlas: texture_2d<f32>;
+@group(0) @binding(3) var image_atlas: texture_2d<f32>;
 
 const SLOT_MASK: u32 = 0x7fffffu;
 const GLYPH_COLOR: u32 = 0x800000u;
 const UNDERLINE: u32 = 0x1000000u;
 const STRIKETHROUGH: u32 = 0x2000000u;
+const IMAGE: u32 = 0x4000000u;
 
 struct VertexOutput {
     @builtin(position) position: vec4<f32>,
@@ -71,7 +75,8 @@ fn vs_main(
     out.position = vec4<f32>(pixel.x / u.viewport.x * 2.0 - 1.0, 1.0 - pixel.y / u.viewport.y * 2.0, 0.0, 1.0);
     out.fg = fg;
     out.bg = vec4<f32>(bg.rgb * bg.a, bg.a);
-    out.slot_origin = vec2<u32>(slot % u.slots_per_row, slot / u.slots_per_row) * cell_px;
+    let slots_per_row = select(u.slots_per_row, u.image_slots_per_row, (glyph & IMAGE) != 0u);
+    out.slot_origin = vec2<u32>(slot % slots_per_row, slot / slots_per_row) * cell_px;
     out.glyph = glyph;
     return out;
 }
@@ -87,7 +92,10 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     // pixel position inside the cell
     let local = vec2<u32>(in.position.xy) % vec2<u32>(u.cell_size);
 
-    if (in.glyph & GLYPH_COLOR) != 0u {
+    if (in.glyph & IMAGE) != 0u {
+        // premultiplied tile, shown texel for texel
+        color = over(textureLoad(image_atlas, in.slot_origin + local, 0), color);
+    } else if (in.glyph & GLYPH_COLOR) != 0u {
         let texel = textureLoad(color_atlas, in.slot_origin + local, 0);
         let a = texel.a * in.fg.a;
         color = over(vec4<f32>(texel.rgb * a, a), color);

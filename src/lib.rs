@@ -102,6 +102,8 @@
 //!   first, then to any installed font that has them.
 //! - Fractional (`wp_fractional_scale_v1`) and integer output scales are
 //!   supported: glyphs are rasterized at the scaled size.
+//! - With the `image` feature, [`widgets::image`] shows pictures, drawn
+//!   natively texel for texel with the API of ratatui-image.
 //! - Only the cells that changed are uploaded, and nothing is rendered when
 //!   no cell changed. See [`WindowBuilder::set_incremental_rendering`] and
 //!   [`WindowBuilder::set_text_gamma`] for tuning.
@@ -122,6 +124,9 @@ mod input;
 mod font;
 mod boxdraw;
 mod atlas;
+mod image_atlas;
+mod images;
+mod placeholder;
 #[cfg(test)]
 mod bench;
 #[cfg(feature = "crossterm")]
@@ -134,6 +139,9 @@ mod window;
 mod render;
 mod backend;
 mod utils;
+#[cfg(feature = "image")]
+#[cfg_attr(docsrs, doc(cfg(feature = "image")))]
+pub mod widgets;
 
 /// Layer shell types used to configure a [`WindowBuilder`].
 pub mod layer {

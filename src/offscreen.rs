@@ -97,6 +97,13 @@ impl Offscreen {
         self.renderer.cell_size()
     }
 
+    /// A [`Picker`](crate::widgets::image::Picker) making images for these cells.
+    #[cfg(feature = "image")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "image")))]
+    pub fn picker(&self) -> crate::widgets::image::Picker {
+        crate::widgets::image::Picker::from_fontsize(self.cell_size().into())
+    }
+
     /// Number of `(columns, rows)` that fit in `width * height` pixels.
     pub fn grid_size(&self, width: u32, height: u32) -> (u16, u16) {
         let (cw, ch) = self.cell_size();
@@ -277,5 +284,181 @@ mod tests {
         // rendering again at another size works
         let image = offscreen.render(&Buffer::empty(Rect::new(0, 0, 5, 1))).unwrap();
         assert_eq!((image.width, image.height), (5 * cw, ch));
+    }
+}
+
+/// Images through the whole pipeline: widget, placeholder cells, image
+/// atlas and shader. Need a GPU, skipped (pass) when there is none.
+#[cfg(all(test, feature = "image"))]
+mod image_tests {
+    use super::*;
+    use crate::widgets::image::{DynamicImage, FontSize, Image as ImageWidget, Picker, Resize, Rgba};
+    use ::image::RgbaImage;
+    use ratatui_core::layout::{Rect, Size};
+    use ratatui_core::style::Color;
+    use ratatui_core::widgets::Widget;
+
+    fn offscreen() -> Option<Offscreen> {
+        let offscreen = Offscreen::new(&WindowBuilder::new().set_font_size(14.0)).ok();
+        if offscreen.is_none() {
+            eprintln!("no gpu, skipping");
+        }
+        offscreen
+    }
+
+    /// An opaque image full of detail: every pixel differs from its neighbours.
+    fn noise(width: u32, height: u32, seed: u32) -> RgbaImage {
+        RgbaImage::from_fn(width, height, |x, y| {
+            let h = (x.wrapping_mul(73_856_093) ^ y.wrapping_mul(19_349_663) ^ seed.wrapping_mul(83_492_791))
+                .wrapping_mul(2_654_435_761);
+            Rgba([(h >> 24) as u8, (h >> 16) as u8, (h >> 8) as u8, 255])
+        })
+    }
+
+    #[test]
+    fn image_is_shown_pixel_for_pixel() {
+        let Some(mut offscreen) = offscreen() else { return };
+        let (cw, ch) = offscreen.cell_size();
+        let picker = offscreen.picker();
+        let source = noise(3 * cw, 2 * ch, 1);
+        let protocol = picker
+            .new_protocol(DynamicImage::ImageRgba8(source.clone()), Size::new(10, 10), Resize::Fit(None))
+            .unwrap();
+        assert_eq!(protocol.size(), Size::new(3, 2));
+
+        let mut buffer = Buffer::empty(Rect::new(0, 0, 6, 4));
+        ImageWidget::new(&protocol).render(Rect::new(1, 1, 5, 3), &mut buffer);
+        let image = offscreen.render(&buffer).unwrap();
+        for (x, y, px) in source.enumerate_pixels() {
+            assert_eq!(image.pixel(cw + x, ch + y), px.0, "pixel {x},{y}");
+        }
+        // the cells around it are untouched
+        let blank = offscreen.render(&Buffer::empty(Rect::new(0, 0, 1, 1))).unwrap().pixel(0, 0);
+        assert_eq!(image.pixel(0, 0), blank);
+        assert_eq!(image.pixel(4 * cw + 1, ch + 1), blank);
+    }
+
+    #[test]
+    fn clipped_image_shows_the_right_tiles() {
+        let Some(mut offscreen) = offscreen() else { return };
+        let (cw, ch) = offscreen.cell_size();
+        let source = noise(5 * cw, 3 * ch, 2);
+        let protocol = offscreen
+            .picker()
+            .new_protocol(DynamicImage::ImageRgba8(source.clone()), Size::new(5, 3), Resize::Fit(None))
+            .unwrap();
+        let mut buffer = Buffer::empty(Rect::new(0, 0, 2, 2));
+        ImageWidget::new(&protocol).allow_clipping(true).render(buffer.area, &mut buffer);
+        let image = offscreen.render(&buffer).unwrap();
+        for y in 0..2 * ch {
+            for x in 0..2 * cw {
+                assert_eq!(image.pixel(x, y), source.get_pixel(x, y).0);
+            }
+        }
+    }
+
+    #[test]
+    fn transparency_shows_the_cell_background() {
+        let Some(mut offscreen) = offscreen() else { return };
+        let (cw, ch) = offscreen.cell_size();
+        // left half transparent, right half half-transparent red
+        let source = RgbaImage::from_fn(2 * cw, ch, |x, _| {
+            if x < cw { Rgba([255, 255, 255, 0]) } else { Rgba([255, 0, 0, 128]) }
+        });
+        let protocol = offscreen
+            .picker()
+            .new_protocol(DynamicImage::ImageRgba8(source), Size::new(2, 1), Resize::Fit(None))
+            .unwrap();
+        let mut buffer = Buffer::empty(Rect::new(0, 0, 2, 1));
+        ImageWidget::new(&protocol).render(buffer.area, &mut buffer);
+        for x in 0..2 {
+            buffer[(x, 0)].set_bg(Color::Rgb(0, 0, 255));
+        }
+        let image = offscreen.render(&buffer).unwrap();
+        assert_eq!(image.pixel(cw / 2, ch / 2), [0, 0, 255, 255]);
+        let [r, g, b, a] = image.pixel(cw + cw / 2, ch / 2);
+        assert!(r.abs_diff(128) <= 1 && g == 0 && b.abs_diff(127) <= 1 && a == 255, "{:?}", [r, g, b, a]);
+    }
+
+    #[test]
+    fn missing_images_show_the_background() {
+        let Some(mut offscreen) = offscreen() else { return };
+        let (cw, ch) = offscreen.cell_size();
+        let protocol = offscreen
+            .picker()
+            .new_protocol(DynamicImage::ImageRgba8(noise(cw, ch, 3)), Size::new(1, 1), Resize::Fit(None))
+            .unwrap();
+        let mut buffer = Buffer::empty(Rect::new(0, 0, 1, 1));
+        ImageWidget::new(&protocol).render(buffer.area, &mut buffer);
+        buffer[(0, 0)].set_bg(Color::Rgb(0, 255, 0));
+        drop(protocol);
+        let image = offscreen.render(&buffer).unwrap();
+        assert_eq!(image.pixel(cw / 2, ch / 2), [0, 255, 0, 255]);
+    }
+
+    #[test]
+    fn full_atlas_evicts_tiles_not_on_screen() {
+        let Some(mut offscreen) = offscreen() else { return };
+        let (cw, ch) = offscreen.cell_size();
+        // room for 8 tiles
+        offscreen.renderer.image_atlas().limit(4, 2);
+        let picker = offscreen.picker();
+        let area = Rect::new(0, 0, 2, 2);
+        let mut protocols = Vec::new();
+        for seed in 0..4 {
+            let source = noise(2 * cw, 2 * ch, 10 + seed);
+            let protocol =
+                picker.new_protocol(DynamicImage::ImageRgba8(source.clone()), area.as_size(), Resize::Fit(None)).unwrap();
+            let mut buffer = Buffer::empty(area);
+            ImageWidget::new(&protocol).render(area, &mut buffer);
+            let image = offscreen.render(&buffer).unwrap();
+            for (x, y, px) in source.enumerate_pixels() {
+                assert_eq!(image.pixel(x, y), px.0, "image {seed} pixel {x},{y}");
+            }
+            // kept alive, so only eviction can free their tiles
+            protocols.push(protocol);
+        }
+        assert!(offscreen.renderer.image_atlas_stats().1 > 0, "no eviction");
+
+        // more tiles on screen than fit: the rest shows the background, no panic
+        let protocol = picker
+            .new_protocol(DynamicImage::ImageRgba8(noise(3 * cw, 3 * ch, 20)), Size::new(3, 3), Resize::Fit(None))
+            .unwrap();
+        let mut buffer = Buffer::empty(Rect::new(0, 0, 3, 3));
+        ImageWidget::new(&protocol).render(buffer.area, &mut buffer);
+        offscreen.render(&buffer).unwrap();
+    }
+
+    #[test]
+    fn images_for_another_cell_size_are_resampled() {
+        let Some(mut offscreen) = offscreen() else { return };
+        let (cw, ch) = offscreen.cell_size();
+        let picker = Picker::from_fontsize(FontSize::from((cw * 2, ch * 2)));
+        let source = RgbaImage::from_pixel(4 * cw, 2 * ch, Rgba([10, 200, 30, 255]));
+        let protocol = picker.new_protocol(DynamicImage::ImageRgba8(source), Size::new(2, 1), Resize::Fit(None)).unwrap();
+        assert_eq!(protocol.size(), Size::new(2, 1));
+        let mut buffer = Buffer::empty(Rect::new(0, 0, 2, 1));
+        ImageWidget::new(&protocol).render(buffer.area, &mut buffer);
+        let image = offscreen.render(&buffer).unwrap();
+        for (x, y) in [(0, 0), (cw, ch - 1), (2 * cw - 1, ch / 2)] {
+            assert_eq!(image.pixel(x, y), [10, 200, 30, 255]);
+        }
+    }
+
+    #[test]
+    fn dropped_images_leave_the_atlas() {
+        let Some(mut offscreen) = offscreen() else { return };
+        let (cw, ch) = offscreen.cell_size();
+        let protocol = offscreen
+            .picker()
+            .new_protocol(DynamicImage::ImageRgba8(noise(2 * cw, ch, 4)), Size::new(2, 1), Resize::Fit(None))
+            .unwrap();
+        let mut buffer = Buffer::empty(Rect::new(0, 0, 2, 1));
+        ImageWidget::new(&protocol).render(buffer.area, &mut buffer);
+        offscreen.render(&buffer).unwrap();
+        assert_eq!(offscreen.renderer.image_atlas_stats().0, 2);
+        drop(protocol);
+        offscreen.render(&Buffer::empty(buffer.area)).unwrap();
+        assert_eq!(offscreen.renderer.image_atlas_stats().0, 0);
     }
 }

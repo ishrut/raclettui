@@ -472,3 +472,74 @@ fn rescale_keeps_content() {
         "the same cells show a glyph after rescaling"
     );
 }
+
+/// Cost of a full screen image: resizing it on the CPU, the first frame
+/// (resolving and uploading every tile) and the frames after it.
+#[cfg(feature = "image")]
+#[test]
+#[ignore = "benchmark, run with --ignored --nocapture"]
+fn bench_image() {
+    use ratatui_core::buffer::Buffer;
+    use ratatui_core::layout::{Rect, Size};
+    use ratatui_core::widgets::Widget;
+
+    use crate::widgets::image::{DynamicImage, Image, Picker, Resize};
+
+    let (device, queue, name) = gpu();
+    println!("\nimage on {name}");
+    let (width, height) = (1920, 1080);
+    let target = texture(&device, width, height);
+    let view = target.create_view(&wgpu::TextureViewDescriptor::default());
+    let mut renderer = GridRenderer::new(&device, &queue, FORMAT, width, height, &WindowBuilder::new()).unwrap();
+    let (cols, rows) = (renderer.cols(), renderer.rows());
+    let area = Rect::new(0, 0, cols as u16, rows as u16);
+
+    // a 4K photo-like source, downscaled to the panel
+    let source = ::image::RgbaImage::from_fn(3840, 2160, |x, y| {
+        let h = (x.wrapping_mul(73_856_093) ^ y.wrapping_mul(19_349_663)).wrapping_mul(2_654_435_761);
+        ::image::Rgba([(x / 15) as u8, (y / 9) as u8, (h >> 24) as u8, 255])
+    });
+    let picker = Picker::from_fontsize(renderer.cell_size().into());
+    let start = Instant::now();
+    let protocol = picker.new_protocol(DynamicImage::ImageRgba8(source), Size::new(area.width, area.height), Resize::Fit(None)).unwrap();
+    println!("  resize 3840x2160 -> {:?} cells (CatmullRom): {:.1} ms", protocol.size(), start.elapsed().as_secs_f64() * 1e3);
+
+    let mut buffer = Buffer::empty(area);
+    Image::new(&protocol).render(area, &mut buffer);
+    let frame = |renderer: &mut GridRenderer| {
+        let start = Instant::now();
+        for y in 0..rows as u16 {
+            for x in 0..cols as u16 {
+                renderer.set_ratatui_cell(u32::from(x), u32::from(y), &buffer[(x, y)]).unwrap();
+            }
+        }
+        let rendered = renderer.needs_render();
+        if rendered {
+            let full = renderer.prepare();
+            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+            crate::window::draw_pass(&mut encoder, &view, full, wgpu::Color::BLACK, renderer);
+            queue.submit(std::iter::once(encoder.finish()));
+            device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        }
+        (start.elapsed(), rendered, renderer.stats.uploaded_bytes)
+    };
+    let (time, _, bytes) = frame(&mut renderer);
+    println!(
+        "  first frame ({} tiles): {:.2} ms, uploaded {} KiB",
+        cols * rows,
+        time.as_secs_f64() * 1e3,
+        bytes / 1024
+    );
+    let mut total = Duration::ZERO;
+    let mut rendered = 0;
+    for _ in 0..FRAMES {
+        let (time, r, _) = frame(&mut renderer);
+        total += time;
+        rendered += usize::from(r);
+    }
+    println!(
+        "  unchanged frames (every cell set again): {:.1} us/frame, rendered {rendered}/{FRAMES}",
+        total.as_secs_f64() * 1e6 / FRAMES as f64
+    );
+    println!("  gpu memory: {} KiB", renderer.gpu_memory() / 1024);
+}

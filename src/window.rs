@@ -283,6 +283,14 @@ impl WgpuWindow {
         self.grid_renderer.cell_size()
     }
 
+    /// A [`Picker`](crate::widgets::image::Picker) making images for this
+    /// window's cells. Get a new one after the output scale changed.
+    #[cfg(feature = "image")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "image")))]
+    pub fn picker(&self) -> crate::widgets::image::Picker {
+        crate::widgets::image::Picker::from_fontsize(self.cell_size().into())
+    }
+
     /// Sets the character and colors of the cell at column `x`, row `y`,
     /// without going through ratatui. Call [`render`](Self::render) to show it.
     ///

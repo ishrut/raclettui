@@ -37,24 +37,25 @@ const UNRESOLVED: u32 = u32::MAX;
 #[derive(Debug)]
 pub(crate) struct AtlasFull;
 
-struct AtlasTexture {
-    texture: wgpu::Texture,
-    view: wgpu::TextureView,
+/// A texture of cell sized slots, shared by the glyph and the image atlas.
+pub(crate) struct AtlasTexture {
+    pub texture: wgpu::Texture,
+    pub view: wgpu::TextureView,
     format: wgpu::TextureFormat,
-    bytes_per_pixel: u32,
+    pub bytes_per_pixel: u32,
     /// Height in slot rows.
     rows: u32,
     max_rows: u32,
     /// Next never used slot.
-    next: u32,
+    pub next: u32,
     /// Evicted slots, reused before `next`.
-    free: Vec<u32>,
+    pub free: Vec<u32>,
 }
 
 impl AtlasTexture {
-    fn new(device: &wgpu::Device, format: wgpu::TextureFormat, width: u32, cell_h: u32, rows: u32, max_rows: u32) -> Self {
+    pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat, width: u32, cell_h: u32, rows: u32, max_rows: u32) -> Self {
         let texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("Glyph Atlas"),
+            label: Some("Atlas"),
             size: wgpu::Extent3d { width, height: rows * cell_h, depth_or_array_layers: 1 },
             mip_level_count: 1,
             sample_count: 1,
@@ -76,7 +77,7 @@ impl AtlasTexture {
 
     /// Hands out a free slot, growing the texture if needed. Increments
     /// `generation` when the texture is replaced.
-    fn alloc(
+    pub fn alloc(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
