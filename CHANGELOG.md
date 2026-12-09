@@ -4,6 +4,33 @@ All notable changes to this project are documented in this file. The format
 is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the
 project follows [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- `outputs()` lists the monitors (`OutputInfo`: connector name,
+  description, mode, position, scale), and `WindowBuilder::set_output`
+  opens a window on the output with that name. `Error::OutputNotFound`
+  when there is none.
+- `lock::SessionLock`: lock screens with `ext-session-lock-v1`. One
+  `WgpuWindow` per output, all on one connection and GPU device, windows
+  for outputs plugged in while locked, and the session stays locked if the
+  locker dies. `Error::LockRefused` when another locker holds the lock.
+- `offscreen::Offscreen` renders a ratatui `Buffer` into an RGBA `Image`
+  without a compositor (thumbnails, previews, snapshot tests), with
+  `Image::save_png`.
+- `WgpuWindow::is_closed` and `WgpuWindow::is_hidden` (no frame callbacks:
+  covered, hidden workspace, output off), to pause animations.
+- `EventReader::pointer_cell`: the cell under the pointer, `None` once it
+  left the window (crossterm has no leave event).
+- `WindowBuilder::cell_size`: the cell size of the font, without a
+  compositor or GPU, to size surfaces in cells before building them.
+### Changed
+
+- A connection can hold several surfaces. Dropping a `WgpuWindow` destroys
+  its surface explicitly.
+- A configure event always allows the next frame to render.
+
 ## [0.5.5] - 2026-12-08
 
 ### Changed

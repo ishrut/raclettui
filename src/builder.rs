@@ -111,6 +111,10 @@ pub struct WindowBuilder {
     /// Which key events are reported, see
     /// [`set_keyboard_enhancement_flags`](Self::set_keyboard_enhancement_flags).
     pub keyboard_enhancement_flags: KeyboardEnhancementFlags,
+
+    /// Name of the output (monitor) to show the surface on, see
+    /// [`set_output`](Self::set_output). `None` lets the compositor choose.
+    pub output: Option<String>,
 }
 
 impl std::default::Default for WindowBuilder {
@@ -145,6 +149,7 @@ impl std::default::Default for WindowBuilder {
             text_gamma: 1.0,
             incremental_rendering: false,
             keyboard_enhancement_flags: KeyboardEnhancementFlags::empty(),
+            output: None,
         }
     }
 }
@@ -289,6 +294,26 @@ impl WindowBuilder {
     /// reports modifier and lock keys on their own.
     pub fn set_keyboard_enhancement_flags(mut self, flags: KeyboardEnhancementFlags) -> Self {
         self.keyboard_enhancement_flags = flags;
+        self
+    }
+
+    /// Size of a cell in logical pixels with this builder's font and font
+    /// size, at scale 1. Loads the font, but needs neither a compositor nor
+    /// a GPU: use it to size a surface in cells before building it.
+    pub fn cell_size(&self) -> Result<(u32, u32), crate::Error> {
+        let fonts = crate::font::FontSet::new(self)?;
+        Ok((fonts.metrics.width, fonts.metrics.height))
+    }
+
+    /// Shows the surface on the output (monitor) with this connector name,
+    /// such as `DP-1`, as listed by [`outputs`](crate::outputs).
+    ///
+    /// By default the compositor chooses, usually the focused output.
+    /// [`build`](Self::build) fails with
+    /// [`Error::OutputNotFound`](crate::Error::OutputNotFound) when no output
+    /// has this name.
+    pub fn set_output(mut self, name: impl Into<String>) -> Self {
+        self.output = Some(name.into());
         self
     }
 }

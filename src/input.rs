@@ -100,7 +100,7 @@ pub(crate) struct Input {
 
     pub grid: GridMetrics,
     pointer_position: Option<(f64, f64)>,
-    pointer_cell: Option<(u16, u16)>,
+    pub pointer_cell: Option<(u16, u16)>,
     /// Held buttons in press order, the first one is reported by `Drag`.
     buttons: Vec<MouseButton>,
     /// Set when a wheel step was reported for an axis in the current frame,
@@ -696,6 +696,10 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandState {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        // pointer positions are converted with the grid of the surface below
+        if let wl_pointer::Event::Enter { surface, .. } = &event {
+            state.pointer_entered(surface);
+        }
         let input = &mut state.input;
         match event {
             wl_pointer::Event::Enter { surface_x, surface_y, .. }

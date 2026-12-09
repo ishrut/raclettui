@@ -130,6 +130,16 @@ impl EventReader {
         self.wayland.borrow_mut().poll_events(Some(timeout))
     }
 
+    /// The cell under the pointer, or `None` when the pointer is outside of
+    /// the window (or of every window of a session lock).
+    ///
+    /// Crossterm has no event for the pointer leaving a terminal, so this is
+    /// a query instead: it is up to date after [`poll`](Self::poll) or
+    /// [`read`](Self::read) dispatched the pending events.
+    pub fn pointer_cell(&self) -> Option<(u16, u16)> {
+        self.wayland.borrow().state.input.pointer_cell
+    }
+
     /// Reads a single [`Event`], blocking until one is available. See [`read`].
     pub fn read(&self) -> io::Result<Event> {
         let mut wayland = self.wayland.borrow_mut();

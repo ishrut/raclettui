@@ -1,5 +1,6 @@
 use std::cell::RefCell;
 use std::ffi::c_void;
+use std::mem::ManuallyDrop;
 use std::ptr::NonNull;
 use std::rc::Rc;
 use pollster::FutureExt as _;
@@ -17,22 +18,72 @@ use crate::colors::{RaclettuiColor, cell_colors};
 use crate::event::{self, EventReader};
 use crate::input::GridMetrics;
 use crate::event::Event;
-use crate::wayland::{self, SCALE_ONE, Wayland};
+use crate::wayland::{SCALE_ONE, SurfaceId, Wayland};
 use crate::Error;
 use crate::WindowBuilder;
+
+/// A wgpu instance, adapter and device, shared by the windows of a
+/// [`SessionLock`](crate::lock::SessionLock) and used by
+/// [`Offscreen`](crate::offscreen::Offscreen) renderers.
+#[derive(Clone)]
+pub(crate) struct Gpu {
+    pub instance: wgpu::Instance,
+    pub adapter: wgpu::Adapter,
+    pub device: wgpu::Device,
+    pub queue: wgpu::Queue,
+}
+
+impl Gpu {
+    /// Picks an adapter, able to present to `surface` when given.
+    pub fn new(instance: wgpu::Instance, surface: Option<&wgpu::Surface<'_>>) -> Result<Self, Error> {
+        let adapter = instance
+            .request_adapter(&wgpu::RequestAdapterOptionsBase {
+                power_preference: wgpu::PowerPreference::default(),
+                force_fallback_adapter: false,
+                compatible_surface: surface,
+            })
+            .block_on()
+            .map_err(Error::WgpuAdapterError)?;
+        let (device, queue) = adapter
+            .request_device(&wgpu::DeviceDescriptor {
+                label: Some("Default Wgpu Device"),
+                required_features: wgpu::Features::empty(),
+                experimental_features: wgpu::ExperimentalFeatures::disabled(),
+                required_limits: wgpu::Limits::default(),
+                // whether to favor performance or memory, performance is default
+                memory_hints: Default::default(),
+                trace: wgpu::Trace::Off,
+            })
+            .block_on()
+            .map_err(Error::WgpuRequestDeviceError)?;
+        Ok(Self { instance, adapter, device, queue })
+    }
+
+    pub fn instance() -> wgpu::Instance {
+        wgpu::Instance::new(&wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::default(),
+            flags: wgpu::InstanceFlags::default(),
+            memory_budget_thresholds: wgpu::MemoryBudgetThresholds::default(),
+            backend_options: wgpu::BackendOptions::default(),
+        })
+    }
+}
 
 /// A layer-shell window rendered on the GPU with `wgpu`.
 ///
 /// Create it with [`WindowBuilder::build`], pass it to ratatui's
 /// `Terminal::new` and read input with [`event::poll`] / [`event::read`].
+/// The windows of a [`SessionLock`](crate::lock::SessionLock) are
+/// `WgpuWindow`s too.
 ///
 /// Only cells that changed are uploaded to the GPU, and when nothing changed
 /// since the last frame, drawing does not render or commit anything.
 pub struct WgpuWindow {
-    // fields are dropped in declaration order: gpu resources first, then the
-    // wgpu surface and finally the wayland objects it points to
+    // the gpu resources must go before the wayland surface they render to:
+    // the wgpu surface is dropped by hand in `Drop`, before the wayland
+    // surface is destroyed
     pub(crate) grid_renderer: GridRenderer,
-    wgpu_surface: wgpu::Surface<'static>,
+    wgpu_surface: ManuallyDrop<wgpu::Surface<'static>>,
     wgpu_device: wgpu::Device,
     wgpu_queue: wgpu::Queue,
     wgpu_config: wgpu::SurfaceConfiguration,
@@ -48,8 +99,10 @@ pub struct WgpuWindow {
     pub(crate) cursor: Position,
     pub(crate) cursor_visible: bool,
 
-    /// Shared with the window's [`EventReader`]s.
+    /// The connection, shared with the window's [`EventReader`]s and the
+    /// other windows of a session lock.
     wayland: Rc<RefCell<Wayland>>,
+    surface: SurfaceId,
 }
 
 impl WindowBuilder {
@@ -59,74 +112,70 @@ impl WindowBuilder {
     /// The window becomes the source of the free [`event::poll`] and
     /// [`event::read`] functions on this thread.
     pub fn build(self) -> Result<WgpuWindow, Error> {
-        let mut wayland = wayland::connect(&self)?;
+        let mut wayland = Wayland::connect(&self)?;
+        let surface = wayland.create_layer_surface(&self)?;
+        let wayland = Rc::new(RefCell::new(wayland));
+        let (window, _) = WgpuWindow::new(wayland.clone(), surface, &self, None)?;
+        // the free `event::poll` / `event::read` functions read this window
+        event::set_current(&wayland);
+        Ok(window)
+    }
+}
 
-        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::default(),
-            flags: wgpu::InstanceFlags::default(),
-            memory_budget_thresholds: wgpu::MemoryBudgetThresholds::default(),
-            backend_options: wgpu::BackendOptions::default(),
-        });
-
-        let display_ptr = NonNull::new(wayland.conn.backend().display_ptr() as *mut c_void)
-            .ok_or(Error::WgpuWindowError)?;
-        let surface = wayland.state.surface.as_ref().ok_or(Error::WaylandSurfaceConfigurationError)?;
-        let surface_ptr = NonNull::new(surface.id().as_ptr() as *mut c_void)
-            .ok_or(Error::WgpuWindowError)?;
-
-        // SAFETY: the display and surface outlive the wgpu surface, which is
-        // dropped first (see the field order of `WgpuWindow`). Event readers
-        // may keep the wayland objects alive even longer.
-        let wgpu_surface = unsafe {
-            instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::RawHandle {
-                raw_display_handle: RawDisplayHandle::Wayland(WaylandDisplayHandle::new(display_ptr)),
-                raw_window_handle: RawWindowHandle::Wayland(WaylandWindowHandle::new(surface_ptr)),
-            })
-        }
-        .map_err(|_| Error::WgpuWindowError)?;
-
-        let adapter = instance
-            .request_adapter(&wgpu::RequestAdapterOptionsBase {
-                power_preference: wgpu::PowerPreference::default(),
-                force_fallback_adapter: false,
-                compatible_surface: Some(&wgpu_surface),
-            })
-            .block_on()
-            .map_err(Error::WgpuAdapterError)?;
-
-        let (wgpu_device, wgpu_queue) = adapter
-            .request_device(&wgpu::DeviceDescriptor {
-                label: Some("Default Wgpu Device"),
-                required_features: wgpu::Features::empty(),
-                experimental_features: wgpu::ExperimentalFeatures::disabled(),
-                required_limits: wgpu::Limits::default(),
-                // whether to favor performance or memory, performance is default
-                memory_hints: Default::default(),
-                trace: wgpu::Trace::Off,
-            })
-            .block_on()
-            .map_err(Error::WgpuRequestDeviceError)?;
+impl WgpuWindow {
+    /// Sets up rendering to the configured surface `surface` of `wayland`,
+    /// with the device of `gpu` or a new one. Returns the device used.
+    pub(crate) fn new(
+        wayland: Rc<RefCell<Wayland>>,
+        surface: SurfaceId,
+        builder: &WindowBuilder,
+        gpu: Option<&Gpu>,
+    ) -> Result<(Self, Gpu), Error> {
+        let instance = gpu.map_or_else(Gpu::instance, |gpu| gpu.instance.clone());
+        let (wgpu_surface, width, height) = {
+            let wayland = wayland.borrow();
+            let display_ptr = NonNull::new(wayland.conn.backend().display_ptr() as *mut c_void)
+                .ok_or(Error::WgpuWindowError)?;
+            let state = wayland.state.surface(surface).ok_or(Error::WaylandSurfaceConfigurationError)?;
+            let surface_ptr = NonNull::new(state.surface.id().as_ptr() as *mut c_void)
+                .ok_or(Error::WgpuWindowError)?;
+            // SAFETY: the display and surface outlive the wgpu surface, which
+            // is dropped before the wayland surface is destroyed (see `Drop`),
+            // and the connection is kept alive by the `Rc` held by the window.
+            let wgpu_surface = unsafe {
+                instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::RawHandle {
+                    raw_display_handle: RawDisplayHandle::Wayland(WaylandDisplayHandle::new(display_ptr)),
+                    raw_window_handle: RawWindowHandle::Wayland(WaylandWindowHandle::new(surface_ptr)),
+                })
+            }
+            .map_err(|_| Error::WgpuWindowError)?;
+            (wgpu_surface, state.width, state.height)
+        };
+        let gpu = match gpu {
+            Some(gpu) => gpu.clone(),
+            None => Gpu::new(instance, Some(&wgpu_surface))?,
+        };
 
         let wgpu_config = utils::wgpu_get_surface_config(
             &wgpu_surface,
-            &adapter,
-            wayland.state.width,
-            wayland.state.height,
-            self.incremental_rendering,
+            &gpu.adapter,
+            width.max(1),
+            height.max(1),
+            builder.incremental_rendering,
         )?;
-        wgpu_surface.configure(&wgpu_device, &wgpu_config);
+        wgpu_surface.configure(&gpu.device, &wgpu_config);
         let view_format = wgpu_config.format.remove_srgb_suffix();
 
         let grid_renderer = GridRenderer::new(
-            &wgpu_device,
-            &wgpu_queue,
+            &gpu.device,
+            &gpu.queue,
             view_format,
             wgpu_config.width,
             wgpu_config.height,
-            &self,
+            builder,
         )?;
 
-        let (r, g, b, a) = cell_colors(&Default::default()).1.set_alpha(self.bg_alpha).to_rgba();
+        let (r, g, b, a) = cell_colors(&Default::default()).1.set_alpha(builder.bg_alpha).to_rgba();
         let a = f64::from(a) / 255.0;
         let clear_color = wgpu::Color {
             r: f64::from(r) / 255.0 * a,
@@ -138,18 +187,15 @@ impl WindowBuilder {
         let persistent = wgpu_config
             .usage
             .contains(wgpu::TextureUsages::COPY_DST)
-            .then(|| PersistentTarget::new(&wgpu_device, &wgpu_config, view_format));
+            .then(|| PersistentTarget::new(&gpu.device, &wgpu_config, view_format));
 
-        wayland.state.input.grid = grid_metrics(&grid_renderer);
-        let wayland = Rc::new(RefCell::new(wayland));
-        // the free `event::poll` / `event::read` functions read this window
-        event::set_current(&wayland);
+        wayland.borrow_mut().state.set_grid(surface, grid_metrics(&grid_renderer));
 
-        Ok(WgpuWindow {
+        let mut window = WgpuWindow {
             grid_renderer,
-            wgpu_surface,
-            wgpu_device,
-            wgpu_queue,
+            wgpu_surface: ManuallyDrop::new(wgpu_surface),
+            wgpu_device: gpu.device.clone(),
+            wgpu_queue: gpu.queue.clone(),
             wgpu_config,
             view_format,
             clear_color,
@@ -157,11 +203,13 @@ impl WindowBuilder {
             cursor: Position::ORIGIN,
             cursor_visible: false,
             wayland,
-        })
+            surface,
+        };
+        // the surface may be scaled already
+        window.sync_size();
+        Ok((window, gpu))
     }
-}
 
-impl WgpuWindow {
     /// Returns a handle reading this window's [`Event`](crate::event::Event)s.
     ///
     /// Only needed with several windows on one thread, otherwise use
@@ -171,14 +219,29 @@ impl WgpuWindow {
         EventReader { wayland: self.wayland.clone() }
     }
 
+    /// Whether the compositor closed the window, e.g. because its output
+    /// was unplugged. A closed window can't be drawn to anymore.
+    pub fn is_closed(&self) -> bool {
+        self.wayland.borrow().state.surface(self.surface).is_none_or(|s| s.closed)
+    }
+
+    /// Whether the window is hidden: the compositor stopped sending frame
+    /// callbacks (the surface is covered, on a hidden workspace or the
+    /// output is off). Known after a draw tried to render. Animations can
+    /// slow down or pause while this is `true`; drawing keeps working and
+    /// the last changes are shown once the window is visible again.
+    pub fn is_hidden(&self) -> bool {
+        self.wayland.borrow().state.surface(self.surface).is_some_and(|s| s.frame_stalled)
+    }
+
     /// Window width in logical pixels.
     pub fn width(&self) -> u32 {
-        self.wayland.borrow().state.width
+        self.wayland.borrow().state.surface(self.surface).map_or(0, |s| s.width)
     }
 
     /// Window height in logical pixels.
     pub fn height(&self) -> u32 {
-        self.wayland.borrow().state.height
+        self.wayland.borrow().state.surface(self.surface).map_or(0, |s| s.height)
     }
 
     /// Number of `(columns, rows)` in the cell grid.
@@ -187,7 +250,9 @@ impl WgpuWindow {
     /// draw resizes the grid.
     pub fn grid_size(&self) -> (u32, u32) {
         let wayland = self.wayland.borrow();
-        let state = &wayland.state;
+        let Some(state) = wayland.state.surface(self.surface) else {
+            return (self.grid_renderer.cols(), self.grid_renderer.rows());
+        };
         let (cell_w, cell_h) = self.grid_renderer.cell_size();
         let renderer_scale = f64::from(self.grid_renderer.scale());
         if (f64::from(state.scale120) / f64::from(SCALE_ONE) - renderer_scale).abs() < f64::EPSILON {
@@ -204,12 +269,13 @@ impl WgpuWindow {
     /// Size of the buffer in physical pixels, the window size times the
     /// output scale.
     pub fn physical_size(&self) -> (u32, u32) {
-        self.wayland.borrow().state.physical_size()
+        self.wayland.borrow().state.surface(self.surface).map_or((0, 0), |s| s.physical_size())
     }
 
     /// Scale factor of the output the window is shown on, e.g. `1.25`.
     pub fn scale_factor(&self) -> f64 {
-        f64::from(self.wayland.borrow().state.scale120) / f64::from(SCALE_ONE)
+        let scale120 = self.wayland.borrow().state.surface(self.surface).map_or(SCALE_ONE, |s| s.scale120);
+        f64::from(scale120) / f64::from(SCALE_ONE)
     }
 
     /// Size of a cell in physical pixels.
@@ -237,21 +303,26 @@ impl WgpuWindow {
     /// Applies a size or scale change from the compositor to the surface,
     /// the glyphs and the grid.
     pub(crate) fn sync_size(&mut self) {
-        let (logical, (width, height), scale120) = {
+        let Some((logical, (width, height), scale120)) = ({
             let wayland = self.wayland.borrow();
-            let state = &wayland.state;
-            ((state.width, state.height), state.physical_size(), state.scale120)
+            wayland
+                .state
+                .surface(self.surface)
+                .map(|state| ((state.width, state.height), state.physical_size(), state.scale120))
+        }) else {
+            return;
         };
         let scale = scale120 as f32 / SCALE_ONE as f32;
         let rescaled = scale != self.grid_renderer.scale();
+        let (width, height) = (width.max(1), height.max(1));
         if !rescaled && (width, height) == (self.wgpu_config.width, self.wgpu_config.height) {
             return;
         }
         if rescaled && let Err(e) = self.grid_renderer.set_scale(scale) {
             eprintln!("raclettui: unable to scale the font: {e}");
         }
-        self.wgpu_config.width = width.max(1);
-        self.wgpu_config.height = height.max(1);
+        self.wgpu_config.width = width;
+        self.wgpu_config.height = height;
         self.wgpu_surface.configure(&self.wgpu_device, &self.wgpu_config);
         self.grid_renderer.resize(width, height);
         if self.persistent.is_some() {
@@ -260,15 +331,16 @@ impl WgpuWindow {
 
         let mut wayland = self.wayland.borrow_mut();
         let state = &mut wayland.state;
+        let Some(surface) = state.surface(self.surface) else { return };
         // both take effect with the next commit, together with the new buffer
-        if let Some(viewport) = &state.viewport {
+        if let Some(viewport) = &surface.viewport {
             viewport.set_destination(logical.0.max(1) as i32, logical.1.max(1) as i32);
-        } else if let Some(surface) = &state.surface {
-            surface.set_buffer_scale((scale120 / SCALE_ONE).max(1) as i32);
+        } else {
+            surface.surface.set_buffer_scale((scale120 / SCALE_ONE).max(1) as i32);
         }
-        let old = state.input.grid;
+        let old = surface.grid;
         let new = grid_metrics(&self.grid_renderer);
-        state.input.grid = new;
+        state.set_grid(self.surface, new);
         // the guess made when the configure event arrived may be off by a cell
         if (old.cols, old.rows) != (new.cols, new.rows) {
             state.input.push(Event::Resize(new.cols, new.rows));
@@ -284,11 +356,14 @@ impl WgpuWindow {
     /// either: the changes are rendered on the first draw after the surface
     /// is shown again.
     pub fn render(&mut self) -> Result<(), Error> {
+        if self.is_closed() {
+            return Err(Error::WindowClosed);
+        }
         self.sync_size();
         if !self.grid_renderer.needs_render() {
             return Ok(());
         }
-        if !self.wayland.borrow_mut().wait_for_frame()? {
+        if !self.wayland.borrow_mut().wait_for_frame(self.surface)? {
             // hidden surface: keep the damage, render once it is shown again
             return Ok(());
         }
@@ -306,7 +381,9 @@ impl WgpuWindow {
             Err(wgpu::SurfaceError::Timeout) => {
                 // nothing was committed so no frame callback will fire; the
                 // damage is kept and rendered on the next call
-                self.wayland.borrow_mut().state.needs_redraw = true;
+                if let Some(surface) = self.wayland.borrow_mut().state.surface_mut(self.surface) {
+                    surface.needs_redraw = true;
+                }
                 return Ok(());
             }
             Err(e) => return Err(Error::WgpuSurfaceError(e)),
@@ -339,10 +416,22 @@ impl WgpuWindow {
         {
             let mut wayland = self.wayland.borrow_mut();
             let qh = wayland.queue.handle();
-            wayland.state.request_frame(&qh)?;
+            wayland.state.request_frame(self.surface, &qh)?;
         }
         output.present();
         Ok(())
+    }
+}
+
+impl Drop for WgpuWindow {
+    fn drop(&mut self) {
+        // SAFETY: the surface is not used after this, and dropped exactly once
+        unsafe { ManuallyDrop::drop(&mut self.wgpu_surface) };
+        // with a shared connection (session lock) the surface must be
+        // destroyed explicitly, the connection stays open
+        if let Ok(mut wayland) = self.wayland.try_borrow_mut() {
+            wayland.destroy_surface(self.surface);
+        }
     }
 }
 
@@ -374,7 +463,7 @@ impl PersistentTarget {
 }
 
 /// Records the grid pass into `view`, clearing it first when drawing everything.
-fn draw_pass(
+pub(crate) fn draw_pass(
     encoder: &mut wgpu::CommandEncoder,
     view: &wgpu::TextureView,
     full: bool,

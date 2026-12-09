@@ -44,6 +44,11 @@ pub enum Error {
     OutOfBounds,
     /// The font metrics needed to compute the cell size are unavailable.
     CharWidthError,
+    /// No output has the name given to [`WindowBuilder::set_output`](crate::WindowBuilder::set_output).
+    OutputNotFound(String),
+    /// The compositor refused to lock the session, e.g. because another
+    /// locker is running, or ended the lock.
+    LockRefused,
 }
 
 impl std::error::Error for Error {
@@ -82,6 +87,8 @@ impl std::fmt::Display for Error {
             Self::UnsupportedBackendFeature => write!(f, "unsupported backend feature"),
             Self::OutOfBounds => write!(f, "setting character out of bounds"),
             Self::CharWidthError => write!(f, "unable to get font metrics to measure cell width"),
+            Self::OutputNotFound(name) => write!(f, "no output named {}", name),
+            Self::LockRefused => write!(f, "the compositor refused to lock the session"),
         }
     }
 }

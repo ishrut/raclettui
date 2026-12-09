@@ -4,6 +4,14 @@ use ratatui_core::layout::{Position, Size};
 use super::window::WgpuWindow;
 use crate::Error;
 
+/// Whether ratatui asks to leave a cell alone (the trailing half of an
+/// image protocol cell, for example), with the old and the new API.
+pub(crate) fn skipped(cell: &ratatui_core::buffer::Cell) -> bool {
+    #[allow(deprecated)]
+    let old = cell.skip;
+    old || cell.diff_option == ratatui_core::buffer::CellDiffOption::Skip
+}
+
 impl ratatui_core::backend::Backend for WgpuWindow {
 
     type Error = crate::Error;
@@ -17,7 +25,7 @@ impl ratatui_core::backend::Backend for WgpuWindow {
         for (x, y, cell) in content {
             let (x, y) = (u32::from(x), u32::from(y));
             // cells outside of the grid can show up for one frame after a resize
-            if cell.skip || x >= cols || y >= rows {
+            if skipped(cell) || x >= cols || y >= rows {
                 continue;
             }
             self.grid_renderer.set_ratatui_cell(x, y, cell)?;
