@@ -25,6 +25,7 @@ project follows [Semantic Versioning](https://semver.org/).
   left the window (crossterm has no leave event).
 - `WindowBuilder::cell_size`: the cell size of the font, without a
   compositor or GPU, to size surfaces in cells before building them.
+- `WgpuWindow::set_bg_alpha` changes the background opacity at runtime.
 - `widgets::image` (cargo feature `image`): images in the cell grid with
   the API of ratatui-image (`Picker`, `Protocol`, `Image`,
   `StatefulProtocol`, `StatefulImage`, `Resize`, `CropOptions`,

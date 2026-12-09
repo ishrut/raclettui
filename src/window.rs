@@ -278,6 +278,18 @@ impl WgpuWindow {
         f64::from(scale120) / f64::from(SCALE_ONE)
     }
 
+    /// Changes the opacity of the background, like
+    /// [`WindowBuilder::set_bg_alpha`] at runtime (to fade a bar out, for
+    /// instance). Cells already drawn keep their opacity until they change:
+    /// call ratatui's `Terminal::clear` after it to redraw everything.
+    pub fn set_bg_alpha(&mut self, alpha: f32) {
+        let alpha = alpha.clamp(0.0, 1.0);
+        self.grid_renderer.set_bg_alpha(alpha);
+        let (r, g, b, _) = cell_colors(&Default::default()).1.to_rgba();
+        let a = f64::from(alpha);
+        self.clear_color = wgpu::Color { r: f64::from(r) / 255.0 * a, g: f64::from(g) / 255.0 * a, b: f64::from(b) / 255.0 * a, a };
+    }
+
     /// Size of a cell in physical pixels.
     pub fn cell_size(&self) -> (u32, u32) {
         self.grid_renderer.cell_size()

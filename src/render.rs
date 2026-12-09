@@ -428,6 +428,22 @@ impl GridRenderer {
         Ok(())
     }
 
+    /// Changes the opacity of cell backgrounds. Cells set before keep their
+    /// old opacity until they are set again (redraw everything after).
+    pub fn set_bg_alpha(&mut self, alpha: f32) {
+        self.bg_alpha = RaclettuiColor::alpha_byte(alpha);
+        let (_, bg) = cell_colors(&Cell::default());
+        let blank = CellInstance { bg: bg.set_alpha(alpha).pack(), ..self.blank };
+        // blank cells take the new background
+        for cell in self.cells.iter_mut().filter(|c| **c == self.blank) {
+            *cell = blank;
+        }
+        self.blank = blank;
+        self.damage.fill((0, self.cols));
+        self.damaged = true;
+        self.full_redraw = true;
+    }
+
     /// Resets every cell to a blank cell.
     pub fn clear(&mut self) {
         for row in 0..self.rows {
