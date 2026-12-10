@@ -151,6 +151,8 @@ pub(crate) struct FontSet {
     /// Every other system face, best candidates first, resolved when a
     /// character is missing from the preferred fallbacks.
     all_faces: Option<Vec<fontdb::ID>>,
+    /// Nerd Font faces, tried first for private use characters.
+    nerd_faces: Option<Vec<fontdb::ID>>,
     /// Font used for characters missing from the primary faces.
     fallback_for: HashMap<char, Option<usize>>,
     scale: ScaleContext,
@@ -184,6 +186,7 @@ impl FontSet {
             faces: [0; 4],
             fallbacks: None,
             all_faces: None,
+            nerd_faces: None,
             fallback_for: HashMap::new(),
             scale: ScaleContext::new(),
             shape: ShapeContext::new(),
@@ -312,6 +315,19 @@ impl FontSet {
     }
 
     fn find_fallback(&mut self, ch: char) -> Option<usize> {
+        // icons: other fonts put unrelated glyphs at the same code points
+        // (old Mac encodings have `fi` at U+F001, Nerd Fonts a music note)
+        if private_use(ch) {
+            let db = &self.db;
+            let nerd = self.nerd_faces.get_or_insert_with(|| nerd_faces(db)).clone();
+            for id in nerd {
+                if let Some(index) = load(&mut self.db, &mut self.fonts, &mut self.loaded, id)
+                    && self.fonts[index].has_char(ch)
+                {
+                    return Some(index);
+                }
+            }
+        }
         let candidates = self.fallbacks.get_or_insert_with(|| {
             let mut ids: Vec<fontdb::ID> = Vec::new();
             let families = FALLBACK_FAMILIES
@@ -474,6 +490,38 @@ impl FontSet {
 }
 
 /// Loads face `id` into `fonts` once, memory mapping the font file.
+/// Whether `ch` is in a Private Use Area, where Nerd Fonts keep their
+/// icons.
+fn private_use(ch: char) -> bool {
+    matches!(ch as u32, 0xE000..=0xF8FF | 0xF0000..=0xFFFFD | 0x100000..=0x10FFFD)
+}
+
+/// How suitable a Nerd Font family is for a cell grid: the `Mono` variants
+/// (icons one cell wide) first, the proportional `Propo` ones last.
+fn nerd_rank(family: &str) -> u8 {
+    // the variant is the last word: `DaddyTimeMono Nerd Font Mono`
+    if family.ends_with("Nerd Font Mono") {
+        0
+    } else if family.ends_with("Propo") {
+        2
+    } else {
+        1
+    }
+}
+
+/// The installed Nerd Font faces, best suited first.
+fn nerd_faces(db: &fontdb::Database) -> Vec<fontdb::ID> {
+    let mut faces: Vec<_> = db
+        .faces()
+        .filter_map(|face| {
+            let family = face.families.iter().find(|(name, _)| name.contains("Nerd Font"))?;
+            Some((nerd_rank(&family.0), face.style != fontdb::Style::Normal, face.weight.0.abs_diff(fontdb::Weight::NORMAL.0), face.id))
+        })
+        .collect();
+    faces.sort_by_key(|&(rank, italic, weight, _)| (rank, italic, weight));
+    faces.into_iter().map(|(.., id)| id).collect()
+}
+
 fn load(
     db: &mut fontdb::Database,
     fonts: &mut Vec<Font>,
@@ -576,6 +624,15 @@ fn scale_into(src: &[u8], src_w: u32, src_h: u32, dst: &mut [u8], dst_w: u32, ds
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nerd_fonts_for_private_use_icons() {
+        assert!(private_use('\u{f001}') && private_use('\u{f0632}'));
+        assert!(!private_use('a') && !private_use('♫'));
+        assert!(nerd_rank("DaddyTimeMono Nerd Font Mono") < nerd_rank("DaddyTimeMono Nerd Font"));
+        assert!(nerd_rank("DaddyTimeMono Nerd Font") < nerd_rank("DaddyTimeMono Nerd Font Propo"));
+        assert_eq!(nerd_rank("Symbols Nerd Font Mono"), 0);
+    }
 
     #[test]
     fn blit_clips() {
