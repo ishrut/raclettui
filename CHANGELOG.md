@@ -44,6 +44,14 @@ project follows [Semantic Versioning](https://semver.org/).
   its surface explicitly.
 - A configure event always allows the next frame to render.
 
+### Fixed
+
+- The rounded powerline separators (U+E0B4 to U+E0B7) are drawn
+  procedurally like the other powerline symbols, as tall as the cell: the
+  font's glyphs were taller than the cell and lost their tops.
+- Private use characters (Nerd Font icons) look in the installed Nerd Fonts
+  first: other fonts put unrelated glyphs at the same code points.
+
 ## [0.5.5] - 2026-12-08
 
 ### Changed

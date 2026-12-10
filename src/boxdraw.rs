@@ -117,6 +117,7 @@ pub(crate) fn render(ch: char, w: u32, h: u32, stroke: u32) -> Option<Vec<u8>> {
         0x2580..=0x259F => block(&mut canvas, c),
         0x2800..=0x28FF => braille(&mut canvas, c),
         0xE0B0..=0xE0B3 => powerline(&mut canvas, c, stroke),
+        0xE0B4..=0xE0B7 => rounded_powerline(&mut canvas, c, stroke),
         _ => return None,
     }
     Some(canvas.data)
@@ -380,6 +381,27 @@ fn braille(canvas: &mut Canvas, c: u32) {
     }
 }
 
+/// Rounded powerline separators U+E0B4 to U+E0B7: half ellipses as tall as
+/// the cell, flat against one side, so a fill continues into the next cell.
+/// Fonts draw them taller than the cell, which clipped their tops.
+fn rounded_powerline(canvas: &mut Canvas, c: u32, stroke: u32) {
+    let (w, h) = (canvas.w as f32, canvas.h as f32);
+    // E0B4/E0B5 bulge to the right from the left edge, E0B6/E0B7 to the left
+    let cx = if c <= 0xE0B5 { 0.0 } else { w };
+    let (rx, ry) = (w, h / 2.0);
+    // the ellipse's normalized radius at a point: 1 on its edge
+    let radius = move |x: f32, y: f32| (((x - cx) / rx).powi(2) + ((y - ry) / ry).powi(2)).sqrt();
+    match c {
+        0xE0B4 | 0xE0B6 => canvas.fill(|x, y| radius(x, y) <= 1.0),
+        // the outlines: a line of the stroke's width along the edge
+        _ => {
+            let t = stroke as f32;
+            let scale = rx.min(ry);
+            canvas.shade(|x, y| t / 2.0 + 0.5 - (radius(x, y) - 1.0).abs() * scale);
+        }
+    }
+}
+
 /// Powerline separators U+E0B0 to U+E0B3.
 fn powerline(canvas: &mut Canvas, c: u32, stroke: u32) {
     let (w, h) = (canvas.w as f32, canvas.h as f32);
@@ -456,6 +478,25 @@ mod tests {
         let full = render('█', w, h, 1).unwrap();
         assert!(full.iter().all(|&a| a == 255));
         assert!(render('a', w, h, 1).is_none());
+    }
+
+    #[test]
+    fn rounded_ends_fill_the_cell_height() {
+        let (w, h) = (8, 16);
+        // ◗ from the left edge: the whole left column, the tip at the right middle
+        let right = render('\u{e0b4}', w, h, 1).unwrap();
+        assert!((1..h - 1).all(|y| at(&right, w, 0, y) > 127), "flat side covers the height");
+        assert!(at(&right, w, w - 1, h / 2) > 127);
+        assert_eq!(at(&right, w, w - 1, 0), 0);
+        assert_eq!(at(&right, w, w - 1, h - 1), 0);
+        // ◖ mirrored
+        let left = render('\u{e0b6}', w, h, 1).unwrap();
+        assert!((1..h - 1).all(|y| at(&left, w, w - 1, y) > 127));
+        assert_eq!(at(&left, w, 0, 0), 0);
+        // the outline is thin: far less ink than the solid one
+        let outline = render('\u{e0b5}', w, h, 1).unwrap();
+        let ink = |m: &[u8]| m.iter().map(|&a| u32::from(a)).sum::<u32>();
+        assert!(ink(&outline) * 2 < ink(&right));
     }
 
     /// Renders `ch` as ASCII art, `#` for covered pixels.
