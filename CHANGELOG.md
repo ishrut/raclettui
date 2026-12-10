@@ -8,6 +8,11 @@ project follows [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- `prefer_hardware_vulkan()`, to call first thing in `main`: on a machine
+  with a GPU it keeps the Vulkan loader from loading Mesa's software
+  driver (lavapipe), which every window otherwise pays for (about 60 MB,
+  and LLVM) without drawing with it. It changes nothing without a GPU or
+  when a driver variable such as `VK_DRIVER_FILES` is set.
 - `outputs()` lists the monitors (`OutputInfo`: connector name,
   description, mode, position, scale), and `WindowBuilder::set_output`
   opens a window on the output with that name. `Error::OutputNotFound`

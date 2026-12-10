@@ -139,6 +139,7 @@ mod window;
 mod render;
 mod backend;
 mod utils;
+mod vulkan;
 #[cfg(feature = "image")]
 #[cfg_attr(docsrs, doc(cfg(feature = "image")))]
 pub mod widgets;
@@ -156,3 +157,4 @@ pub use builder::WindowBuilder;
 pub use error::Error;
 pub use window::WgpuWindow;
 pub use wayland::{OutputInfo, outputs};
+pub use vulkan::prefer_hardware_vulkan;
