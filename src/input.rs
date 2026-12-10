@@ -54,13 +54,15 @@ impl GridMetrics {
     /// The cell containing the surface-local pixel position `(x, y)`.
     ///
     /// Positions in the padding strip right / below the grid are clamped to
-    /// the last column / row. Returns `None` for an empty grid.
+    /// the last column / row. A surface thinner than a cell (a strip that
+    /// only watches for the pointer) counts as one cell there. Returns
+    /// `None` before the cell size is known.
     pub fn cell_at(&self, x: f64, y: f64) -> Option<(u16, u16)> {
-        if self.cols == 0 || self.rows == 0 || self.cell_width <= 0.0 || self.cell_height <= 0.0 {
+        if self.cell_width <= 0.0 || self.cell_height <= 0.0 {
             return None;
         }
-        let col = (x / self.cell_width).floor().clamp(0.0, f64::from(self.cols - 1)) as u16;
-        let row = (y / self.cell_height).floor().clamp(0.0, f64::from(self.rows - 1)) as u16;
+        let col = (x / self.cell_width).floor().clamp(0.0, f64::from(self.cols.max(1) - 1)) as u16;
+        let row = (y / self.cell_height).floor().clamp(0.0, f64::from(self.rows.max(1) - 1)) as u16;
         Some((col, row))
     }
 }
@@ -756,6 +758,9 @@ mod tests {
         assert_eq!(grid.cell_at(85.0, 95.0), Some((7, 3)));
         assert_eq!(grid.cell_at(-1.0, -1.0), Some((0, 0)));
         assert_eq!(GridMetrics::default().cell_at(5.0, 5.0), None);
+        // a strip a few pixels tall: no full row, still the pointer's
+        let strip = GridMetrics { cell_width: 10.0, cell_height: 20.0, cols: 192, rows: 0 };
+        assert_eq!(strip.cell_at(500.0, 1.0), Some((50, 0)));
     }
 
     fn input() -> Input {
