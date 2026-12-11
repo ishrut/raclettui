@@ -1,6 +1,6 @@
 [package]
 name = "raclettui"
-version = "0.5.5"
+version = "0.6.0"
 edition = "2024"
 # wgpu 28 requires 1.92
 rust-version = "1.92"

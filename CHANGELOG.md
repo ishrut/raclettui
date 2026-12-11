@@ -6,6 +6,8 @@ project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-11
+
 ### Added
 
 - `Picker::set_release_after_upload`: images that drop their pixels once
@@ -134,5 +136,7 @@ project follows [Semantic Versioning](https://semver.org/).
 
 Previous release.
 
+[Unreleased]: https://github.com/ishrut/raclettui/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/ishrut/raclettui/compare/v0.5.5...v0.6.0
 [0.5.5]: https://github.com/ishrut/raclettui/compare/v0.4.0...v0.5.5
 [0.4.0]: https://github.com/ishrut/raclettui/releases/tag/v0.4.0
