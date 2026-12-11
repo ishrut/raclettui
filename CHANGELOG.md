@@ -8,6 +8,10 @@ project follows [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- `Picker::set_release_after_upload`: images that drop their pixels once
+  a window has uploaded them to the GPU, halving what an image costs. A
+  window needing them again shows nothing there and `Protocol::is_lost`
+  turns true, to make the protocol again.
 - `prefer_hardware_vulkan()`, to call first thing in `main`: on a machine
   with a GPU it keeps the Vulkan loader from loading Mesa's software
   driver (lavapipe), which every window otherwise pays for (about 60 MB,

@@ -446,6 +446,29 @@ mod image_tests {
     }
 
     #[test]
+    fn released_images_keep_showing_where_uploaded() {
+        let (Some(mut offscreen), Some(mut other)) = (offscreen(), offscreen()) else { return };
+        let (cw, ch) = offscreen.cell_size();
+        let source = noise(2 * cw, ch, 5);
+        let mut picker = offscreen.picker();
+        picker.set_release_after_upload(true);
+        let protocol = picker.new_protocol(DynamicImage::ImageRgba8(source.clone()), Size::new(2, 1), Resize::Fit(None)).unwrap();
+        let mut buffer = Buffer::empty(Rect::new(0, 0, 2, 1));
+        ImageWidget::new(&protocol).render(buffer.area, &mut buffer);
+        // uploaded, then the pixels go: the tiles stay in the atlas
+        for _ in 0..2 {
+            let image = offscreen.render(&buffer).unwrap();
+            for (x, y, px) in source.enumerate_pixels() {
+                assert_eq!(image.pixel(x, y), px.0);
+            }
+        }
+        assert!(!protocol.is_lost());
+        // another window needs the pixels: lost, so the app makes it again
+        other.render(&buffer).unwrap();
+        assert!(protocol.is_lost());
+    }
+
+    #[test]
     fn dropped_images_leave_the_atlas() {
         let Some(mut offscreen) = offscreen() else { return };
         let (cw, ch) = offscreen.cell_size();

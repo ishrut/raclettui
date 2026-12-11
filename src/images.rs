@@ -8,9 +8,14 @@
 //! The registry only holds weak references. An image is removed when the
 //! last [`Arc<ImageData>`] (held by the widgets' protocols) is dropped, and
 //! renderers then drop its tiles.
+//!
+//! An image made to be `release`d drops its pixels once a renderer has
+//! uploaded every tile: its tiles live on in that renderer's atlas. A
+//! renderer that needs them afterwards (another window, an eviction) marks
+//! the image lost, and the app makes it again.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, Weak};
 
 use crate::placeholder::MAX_ID;
@@ -77,7 +82,36 @@ impl Pixels {
 #[derive(Debug)]
 pub(crate) struct ImageData {
     pub id: u32,
-    pub pixels: Arc<Pixels>,
+    /// Its size in tiles, kept when the pixels are released.
+    pub cols: u32,
+    pub rows: u32,
+    pixels: Mutex<Option<Arc<Pixels>>>,
+    /// Drop the pixels once a renderer uploaded every tile.
+    pub release: bool,
+    lost: AtomicBool,
+}
+
+impl ImageData {
+    /// The pixels, `None` once released.
+    pub fn pixels(&self) -> Option<Arc<Pixels>> {
+        self.pixels.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Drops the pixels, when the image was made to be released.
+    pub fn release_pixels(&self) {
+        if self.release {
+            *self.pixels.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
+    }
+
+    /// A renderer needed the pixels after they were released.
+    pub fn mark_lost(&self) {
+        self.lost.store(true, Ordering::Relaxed);
+    }
+
+    pub fn is_lost(&self) -> bool {
+        self.lost.load(Ordering::Relaxed)
+    }
 }
 
 impl Drop for ImageData {
@@ -93,9 +127,10 @@ impl Drop for ImageData {
 static REGISTRY: LazyLock<Mutex<HashMap<u32, Weak<ImageData>>>> = LazyLock::new(Default::default);
 static NEXT_ID: AtomicU32 = AtomicU32::new(1);
 
-/// Registers `pixels` under a new id.
+/// Registers `pixels` under a new id; with `release`, they are dropped once
+/// a renderer uploaded them.
 #[cfg_attr(not(any(test, feature = "image")), allow(dead_code))]
-pub(crate) fn register(pixels: Pixels) -> Arc<ImageData> {
+pub(crate) fn register(pixels: Pixels, release: bool) -> Arc<ImageData> {
     let mut registry = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
     // ids wrap around after 16 million images, skipping the ones still alive
     let id = loop {
@@ -104,7 +139,7 @@ pub(crate) fn register(pixels: Pixels) -> Arc<ImageData> {
             break id;
         }
     };
-    let data = Arc::new(ImageData { id, pixels: Arc::new(pixels) });
+    let data = Arc::new(ImageData { id, cols: pixels.cols, rows: pixels.rows, pixels: Mutex::new(Some(Arc::new(pixels))), release, lost: AtomicBool::new(false) });
     registry.insert(id, Arc::downgrade(&data));
     data
 }
@@ -124,7 +159,7 @@ mod tests {
 
     #[test]
     fn unregistered_on_drop() {
-        let data = register(pixels((2, 3), 1, 1, 255));
+        let data = register(pixels((2, 3), 1, 1, 255), false);
         let id = data.id;
         assert!(get(id).is_some_and(|d| Arc::ptr_eq(&d, &data)));
         let clone = data.clone();
@@ -136,10 +171,23 @@ mod tests {
 
     #[test]
     fn ids_are_unique() {
-        let a = register(pixels((1, 1), 1, 1, 0));
-        let b = register(pixels((1, 1), 1, 1, 0));
+        let a = register(pixels((1, 1), 1, 1, 0), false);
+        let b = register(pixels((1, 1), 1, 1, 0), false);
         assert_ne!(a.id, b.id);
         assert_ne!(a.id, 0);
+    }
+
+    #[test]
+    fn released_only_when_asked() {
+        let kept = register(pixels((1, 1), 2, 1, 0), false);
+        kept.release_pixels();
+        assert!(kept.pixels().is_some());
+        let released = register(pixels((1, 1), 2, 1, 0), true);
+        released.release_pixels();
+        assert!(released.pixels().is_none() && (released.cols, released.rows) == (2, 1));
+        assert!(!released.is_lost());
+        released.mark_lost();
+        assert!(released.is_lost());
     }
 
     #[test]

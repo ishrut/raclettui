@@ -123,12 +123,13 @@ impl From<(u32, u32)> for FontSize {
 pub struct Picker {
     font_size: FontSize,
     background_color: Option<Rgba<u8>>,
+    release: bool,
 }
 
 impl Picker {
     /// A picker for cells of `font_size` pixels.
     pub fn from_fontsize(font_size: FontSize) -> Self {
-        Self { font_size, background_color: None }
+        Self { font_size, background_color: None, release: false }
     }
 
     /// Size of a cell in pixels.
@@ -148,12 +149,21 @@ impl Picker {
         self.background_color
     }
 
+    /// Makes [`new_protocol`](Self::new_protocol) images that drop their
+    /// pixels once a window has uploaded them to the GPU, which halves
+    /// what an image costs. The window keeps showing it; a window that
+    /// needs it again (another one, or after an eviction) shows nothing
+    /// there and [`Protocol::is_lost`] turns true: make a new protocol.
+    pub fn set_release_after_upload(&mut self, release: bool) {
+        self.release = release;
+    }
+
     /// Resizes `image` with `resize` to fit `size` cells, for an [`Image`].
     ///
     /// The protocol is as many cells as the resized image covers (see
     /// [`Protocol::size`]), never more than `size`.
     pub fn new_protocol(&self, image: DynamicImage, size: Size, resize: Resize) -> Result<Protocol, Error> {
-        Ok(Protocol::new(encode(&image, self.font_size, &resize, size, self.background_color)))
+        Ok(Protocol::new(encode(&image, self.font_size, &resize, size, self.background_color), self.release))
     }
 
     /// A protocol resizing `image` to the area it is rendered in, for a
@@ -376,15 +386,20 @@ impl std::fmt::Debug for Protocol {
 }
 
 impl Protocol {
-    fn new(pixels: Pixels) -> Self {
-        Self { data: images::register(pixels) }
+    fn new(pixels: Pixels, release: bool) -> Self {
+        Self { data: images::register(pixels, release) }
     }
 
     /// Size of the image in cells.
     pub fn size(&self) -> Size {
-        let pixels = &self.data.pixels;
         let clamp = |v: u32| v.min(u32::from(u16::MAX)) as u16;
-        Size::new(clamp(pixels.cols), clamp(pixels.rows))
+        Size::new(clamp(self.data.cols), clamp(self.data.rows))
+    }
+
+    /// Whether a window needed the pixels after they were released (see
+    /// [`Picker::set_release_after_upload`]): make a new protocol.
+    pub fn is_lost(&self) -> bool {
+        self.data.is_lost()
     }
 
     /// Always `None`: an image that doesn't fit is clipped, never left out.
@@ -565,7 +580,7 @@ impl ResizeEncodeRender for StatefulProtocol {
     fn resize_encode(&mut self, resize: &Resize, size: Size) {
         let key = self.key(resize, size);
         let pixels = encode(&self.source, self.font_size, resize, size, self.background_color);
-        self.protocol = Some((Protocol::new(pixels), key));
+        self.protocol = Some((Protocol::new(pixels, false), key));
         self.last_encoding_result = Some(Ok(()));
     }
 

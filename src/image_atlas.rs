@@ -12,6 +12,8 @@
 //! - When the atlas is full, the slots of tiles not on screen are evicted.
 //! - Tiles of images that were dropped are forgotten; their slots are
 //!   reclaimed once no cell shows them.
+//! - Images made to be released drop their pixels once every tile is
+//!   uploaded; a tile needed after that marks the image lost.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Weak};
@@ -29,8 +31,9 @@ const INITIAL_ROWS: u32 = 8;
 /// An image the atlas holds tiles of.
 struct Resident {
     image: Weak<ImageData>,
-    /// The image's pixels, or a copy resampled to this atlas' cell size.
-    pixels: Arc<Pixels>,
+    /// The image's pixels, or a copy resampled to this atlas' cell size;
+    /// `None` once released.
+    pixels: Option<Arc<Pixels>>,
 }
 
 /// Tiles waiting to be uploaded: `len` consecutive tiles of row `row`
@@ -138,19 +141,30 @@ impl ImageAtlas {
             return Ok(Some(slot));
         }
         let pixels = if alive {
-            self.resident[&id].pixels.clone()
+            let resident = &self.resident[&id];
+            match &resident.pixels {
+                Some(pixels) => pixels.clone(),
+                // released, and a tile is needed again (it was evicted)
+                None => {
+                    if let Some(image) = resident.image.upgrade() {
+                        image.mark_lost();
+                    }
+                    return Ok(None);
+                }
+            }
         } else {
             // never seen, or dropped and the id possibly reused
             self.forget(id);
             let Some(image) = images::get(id) else {
                 return Ok(None);
             };
-            let pixels = if image.pixels.cell == (self.cell_w, self.cell_h) {
-                image.pixels.clone()
-            } else {
-                Arc::new(image.pixels.resample((self.cell_w, self.cell_h)))
+            let Some(source) = image.pixels() else {
+                // released after another window uploaded it
+                image.mark_lost();
+                return Ok(None);
             };
-            self.resident.insert(id, Resident { image: Arc::downgrade(&image), pixels: pixels.clone() });
+            let pixels = if source.cell == (self.cell_w, self.cell_h) { source } else { Arc::new(source.resample((self.cell_w, self.cell_h))) };
+            self.resident.insert(id, Resident { image: Arc::downgrade(&image), pixels: Some(pixels.clone()) });
             pixels
         };
         if row >= pixels.rows || col >= pixels.cols {
@@ -216,6 +230,25 @@ impl ImageAtlas {
         texture.free.len().saturating_sub(before)
     }
 
+    /// Drops the pixels of images made to be released once all their
+    /// tiles are uploaded.
+    fn release_uploaded(&mut self) {
+        let mut counts: HashMap<u32, u32> = HashMap::new();
+        for (id, resident) in &mut self.resident {
+            let Some(pixels) = &resident.pixels else { continue };
+            let Some(image) = resident.image.upgrade().filter(|i| i.release) else { continue };
+            if counts.is_empty() {
+                for key in self.tiles.keys() {
+                    *counts.entry(key.0).or_default() += 1;
+                }
+            }
+            if counts.get(id).copied().unwrap_or(0) >= pixels.rows * pixels.cols {
+                resident.pixels = None;
+                image.release_pixels();
+            }
+        }
+    }
+
     /// Uploads the pending tiles and drops the pixels of dropped images.
     pub fn flush(&mut self, queue: &wgpu::Queue) -> usize {
         let mut bytes = 0;
@@ -246,6 +279,7 @@ impl ImageAtlas {
             }
         }
         self.pending.clear();
+        self.release_uploaded();
         if self.resident.values().any(|r| r.image.strong_count() == 0) {
             self.resident.retain(|_, r| r.image.strong_count() > 0);
             let resident = &self.resident;
